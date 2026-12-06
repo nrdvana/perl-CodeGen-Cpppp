@@ -14,6 +14,12 @@ use CodeGen::Cpppp::Output;
 use Exporter ();
 require version;
 
+# The template whose code is currently executing, if any.
+our $current_template;
+# Set by _new_nested_template for the duration of the nested constructor
+our $_nesting_caller;
+sub CALLER() { -1 }
+
 =head1 DESCRIPTION
 
 This is the base class for all Template classes compiled from cpppp source.
@@ -46,12 +52,13 @@ package CodeGen::Cpppp::Template::Exports {
       PUBLIC     => 'public',
       PROTECTED  => 'protected',
       PRIVATE    => 'private',
+      CALLER     => -1,
    };
    use Carp qw( carp croak );
    use CodeGen::Cpppp::CSyntax qw( c_str c_str_escape );
    sub enum { require CodeGen::Cpppp::Enum; goto \&CodeGen::Cpppp::Enum::new; }
 
-   our @EXPORT_OK= qw( PUBLIC PROTECTED PRIVATE compile_cpppp create_template
+   our @EXPORT_OK= qw( PUBLIC PROTECTED PRIVATE CALLER compile_cpppp create_template
      format_commandline format_timestamp enum c_str c_str_escape
    );
    our %EXPORT_TAGS= (
@@ -119,7 +126,7 @@ sub output { $_[0]->flush->{output} }
 
 sub current_output_section($self, $new=undef) {
    if (defined $new) {
-      $self->output->has_section($new)
+      $new eq CALLER || $self->{output}->has_section($new)
          or croak "No defined output section '$new'";
       $self->_finish_render;
       $self->{current_output_section}= $new;
@@ -231,13 +238,63 @@ sub new($class, @args) {
       )),
       indent => $class->template_builder->{indent},
       output => CodeGen::Cpppp::Output->new,
-      current_output_section => 'private',
+      current_output_section => CALLER,
       %attrs,
    }, $class;
    Scalar::Util::weaken($self->{context})
       if $self->{context};
-   $self->_template_init;
-   $self->flush;
+   # Was this constructor called via 'template(...)' of another template?
+   # If so, the CALLER section of this template flows into that template.
+   my $caller= $_nesting_caller;
+   local $_nesting_caller= undef;
+   if ($caller) {
+      $self->{nested}= 1;
+      $caller->{interp_nested}++ if defined $caller->{interp_nested};
+   }
+   {
+      local $current_template= $self;
+      local $self->{caller}= $caller;
+      $self->_template_init;
+      $self->_finish_render;
+   }
+   $self;
+}
+
+# Implementation of the 'template' function available inside templates.
+sub _new_nested_template($self, $class_or_filename, @params) {
+   $class_or_filename= "$class_or_filename";
+   my $class= $class_or_filename->isa(__PACKAGE__)? $class_or_filename
+      : $self->context? $self->context->require_template($class_or_filename)
+      : croak "Can't load template '$class_or_filename' without a 'context'";
+   my %params= (
+      context => $self->context,
+      output => $self->{output},
+      !(@params&1)? @params
+      : 1 == @params && ref $params[0] eq 'HASH'? %{$params[0]}
+      : croak("Expected even-length key/val list, or hashref"),
+   );
+   local $_nesting_caller= $self;
+   $class->new(\%params);
+}
+
+# Public methods (from 'sub NAME' in a template) are dispatched through here.
+# If this object was created by another template's 'template(...)' call, then
+# for the duration of the method the CALLER section is directed to whichever
+# template is calling the method, and is delivered when the method returns.
+sub _call_template_sub {
+   my ($self, $code)= (shift, shift);
+   my $caller= $current_template;
+   goto $code
+      if !$self->{nested} || !$caller
+      || Scalar::Util::refaddr($caller) == Scalar::Util::refaddr($self);
+   $caller->{interp_nested}++ if defined $caller->{interp_nested};
+   local $current_template= $self;
+   local $self->{caller}= $caller;
+   my @ret= wantarray? $code->(@_)
+      : defined wantarray? scalar $code->(@_)
+      : do { $code->(@_); () };
+   $self->_finish_render;
+   wantarray? @ret : $ret[0];
 }
 
 # parent class method only gets called when subclass hasn't been compiled
@@ -349,9 +406,9 @@ sub define_template_macro($self, $name, $code) {
 
 sub _render_pod_block($self, $i) {
    if ($self->emit_POD) {
-      $self->_finish_render;
       my $blocks= $self->template_builder->{pod_blocks};
-      $self->{output}->append($self->{current_output_section} => $blocks->[$i]);
+      $self->{current_out} //= '';
+      $self->{current_out} .= $blocks->[$i]{pod};
    }
 }
 
@@ -378,8 +435,29 @@ sub _finish_render($self) {
          " "x(1 + $maxcol - ($-[0] - $linestart) + ($1? $maxdigit - length($1) : 0))
          /gex;
    }
-   $self->{output}->append($self->{current_output_section} => $self->{current_out});
+   my $text= $self->{current_out};
    $self->{current_out}= '';
+   return unless length $text;
+   my $section= $self->{current_output_section};
+   # Output generated while evaluating a "${{ ... }}" of this template, in the
+   # section that was current when the evaluation started, becomes part of the
+   # interpolated value.
+   if ($self->{interp} && $section eq $self->{interp}[1]) {
+      ${$self->{interp}[0]} .= $text;
+   }
+   # CALLER section is added to the buffer of the template that is calling
+   # this one, or is an alias for 'private' if this is the top-level template.
+   elsif ($section eq CALLER) {
+      if (my $caller= $self->{caller}) {
+         $caller->{current_out} //= '';
+         $caller->{current_out} .= $text;
+      } else {
+         $self->{output}->append(private => $text);
+      }
+   }
+   else {
+      $self->{output}->append($section => $text);
+   }
 }
 
 sub _colmarker($colgroup_id) { join '', "\x{200A}", map chr(0x2000+$_), split //, $colgroup_id; }
@@ -416,18 +494,51 @@ sub _render_code_block {
          my $cur_line= substr($$out, rindex($$out, "\n")+1);
          (my $indent_prefix= $cur_line) =~ s/\S/ /g;
          local $CodeGen::Cpppp::current_indent_prefix= $indent_prefix;
-         local $CodeGen::Cpppp::indent= $self->indent if defined $self->indent;
+         # Generated code should use this template's indent, unless this
+         # output is headed into a calling template, whose indent is then
+         # already in effect.
+         local $CodeGen::Cpppp::indent= $self->indent
+            if defined $self->indent
+               && !($self->{caller} && $self->{current_output_section} eq CALLER);
          # it is "inline" context if non-whitespace occurs on this line already
          my $is_inline= !!($cur_line =~ /\S/);
          local $CodeGen::Cpppp::current_is_inline= $is_inline;
 
          # Avoid using $_ up to this point so that $_ pases through
          # from the surrounding code into the evals
-         my @out= $fn->($self, $out);
-         # Expand arrayref and coderefs in the returned list
-         @out= @{$out[0]} if @out == 1 && ref $out[0] eq 'ARRAY';
-         ref eq 'CODE' && ($_= $_->($self, $out)) for @out;
-         @out= grep defined, @out;
+         # While the expression runs, anything this template renders (and any
+         # CALLER output of nested templates) is collected into a separate
+         # buffer instead of the text of this block.  Section changes made by
+         # the expression end when the expression does.
+         my ($sunk, $nested, @out)= ('', 0);
+         {
+            local $current_template= $self;
+            local $self->{current_out}= '';
+            local $self->{current_out_colgroup_state}= {};
+            local $self->{current_output_section}= $self->{current_output_section};
+            local $self->{interp}= [ \$sunk, $self->{current_output_section} ];
+            local $self->{interp_nested}= 0;
+            @out= $fn->($self, $out);
+            # Expand arrayref and coderefs in the returned list
+            @out= @{$out[0]} if @out == 1 && ref $out[0] eq 'ARRAY';
+            ref eq 'CODE' && ($_= $_->($self, $out)) for @out;
+            $self->_finish_render;
+            $nested= $self->{interp_nested};
+         }
+         # The template objects themselves are not output
+         @out= grep defined && !(Scalar::Util::blessed($_) && $_->isa(__PACKAGE__)), @out;
+         # Collected output is a block of whole lines; the newline that ends it
+         # is supplied by the text following the interpolation.
+         if (length $sunk) {
+            $sunk =~ s/\n\Z//;
+            unshift @out, $sunk;
+         }
+         # If a nested template ran but had nothing for this spot (it wrote to
+         # other sections) and the expression is alone on its line, remove the line.
+         elsif ($nested && !@out && !$is_inline && substr($text, $at, 1) eq "\n") {
+            $$out =~ s/[ \t]+\Z//;
+            $at++;
+         }
          # Now decide how to join this into the code template.
          # If this interpolation does not occur at the beginning of the line,
          my $join_sep= $";
@@ -467,14 +578,18 @@ sub _render_code_block {
             my $str= shift @out;
             $str .= $join_sep . $_ for @out;
             # Autoindent: if new text contains newline, add current indent to start of each line.
-            if ($self->{autoindent} && length $indent_prefix) {
-               $str =~ s/\n/\n$indent_prefix/g;
+            # Nested template output is always indented.  Empty lines are left empty.
+            if (($self->{autoindent} || length $sunk) && length $indent_prefix) {
+               $str =~ s/\n(?!\n)/\n$indent_prefix/g;
             }
             $$out .= $str;
          }
       }
    }
    $$out .= substr($text, $at);
+   # No return value, so that a sub ending with template text returns nothing
+   # when called from an interpolation.
+   return;
 }
 
 1;

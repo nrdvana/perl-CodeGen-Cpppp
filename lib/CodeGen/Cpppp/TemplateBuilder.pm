@@ -128,8 +128,8 @@ sub new($class, %attrs) {
    $src= \delete $attrs{cpppp_source} if defined $attrs{cpppp_source};
 
    $attrs{cpppp_source}= '';
-   $attrs{autoindent} //= 0;
-   $attrs{autocolumn} //= 0;
+   $attrs{autoindent} //= 1;
+   $attrs{autocolumn} //= 1;
    $attrs{cpppp_perl}= '';
    $attrs{params}= {};
    $attrs{subs}= {};
@@ -600,9 +600,10 @@ sub _install_sub_accessor($self, $name) {
    my $class= $self->template_class;
    _clean_scope_eval(<<PERL) or croak $@;
    sub ${class}::${name} {
-      my \$m= shift->{'&$name'}
+      my \$m= \$_[0]{'&$name'}
          or Carp::croak(q{Template execution did not define 'sub $name'});
-      goto \$m;
+      splice(\@_, 1, 0, \$m);
+      goto \&CodeGen::Cpppp::Template::_call_template_sub;
    }
    1
 PERL
@@ -639,10 +640,11 @@ sub _template_scope_functions($self) {
       'my sub param { unshift @_, $self; goto $self->can("_template_init_param") }',
       'my sub define { unshift @_, $self; goto $self->can("define_template_macro") }',
       'my sub section { unshift @_, $self; goto $self->can("current_output_section") }',
-      'my sub template { unshift @_, $self->context; goto $self->context->can("new_template") }',
+      'my sub template { unshift @_, $self; goto $self->can("_new_nested_template") }',
       'my sub PUBLIC { "public" }',
       'my sub PROTECTED { "protected" }',
       'my sub PRIVATE { "private" }',
+      'my sub CALLER { -1 }',
       'my $trim_comma= CodeGen::Cpppp::AntiCharacter->new(qr/,/, qr/\s*/);',
       'my $trim_ws= CodeGen::Cpppp::AntiCharacter->new(qr/\s*/);',
    );

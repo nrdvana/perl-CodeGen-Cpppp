@@ -25,7 +25,7 @@ say $template_from_string->isa('CodeGen::Cpppp::Template');
    
    template_builder->parse(<<END, __FILE__, __LINE__+1)
 if (cond) {
-## template($template_from_string);
+   \${{ template($template_from_string) }}
 }
 END
 }
