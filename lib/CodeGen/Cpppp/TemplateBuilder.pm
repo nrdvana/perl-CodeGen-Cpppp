@@ -360,16 +360,18 @@ sub _gen_perl_call_code_block($self, $parsed, $indent='') {
          }
          $cache{$s->{eval}}= $s->{eval_idx}= $i++;
          my $sig= $s->{eval} =~ /self|output/? '($self, $output)' : '';
-         if ($s->{line} == $cur_line) {
+         # An expression can span lines; the perl needs to begin on the line
+         # where the expression began.
+         my $start_line= $s->{start_line} // $s->{line};
+         if ($start_line == $cur_line) {
             $code .= qq{, sub${sig}{ $s->{eval} }};
-         } elsif ($s->{line} == $cur_line+1) {
-            $cur_line++;
+         } elsif ($start_line == $cur_line+1) {
             $code .= qq{,\n$indent  sub${sig}{ $s->{eval} }};
          } else {
-            $code .= qq{,\n# line $s->{line} "$parsed->{file}"\n$indent  sub${sig}{ $s->{eval} }};
-            $cur_line= $s->{line};
-            $cur_line++ for $s->{eval} =~ /\n/g;
+            $code .= qq{,\n# line $start_line "$parsed->{file}"\n$indent  sub${sig}{ $s->{eval} }};
          }
+         $cur_line= $start_line;
+         $cur_line++ for $s->{eval} =~ /\n/g;
       }
    }
    $code .= "\n$indent" if index($code, "\n") >= 0;
@@ -414,6 +416,7 @@ sub _parse_code_block($self, $text, $file=undef, $orig_line=undef) {
       $self->{coltrack}{$c}{line}= $line;
    }
    local our $start;
+   local our $start_line;
    local our @subst;
    local $_= $text;
    # Parse and record the locations of the embedded perl statements
@@ -430,7 +433,7 @@ sub _parse_code_block($self, $text, $file=undef, $orig_line=undef) {
       )
       
       # Start of a perl expression in a quoted string
-      [\$\@] (?{ $start= -1+pos }) 
+      [\$\@] (?{ $start= -1+pos; $start_line= $line; })
          (?:
            \{ (?&BALANCED_EXPR) \}           # 
            | [\w_]+                          # plain variable
@@ -438,7 +441,7 @@ sub _parse_code_block($self, $text, $file=undef, $orig_line=undef) {
                (?: -> )?
                (?: \{ (?&BALANCED_EXPR) \} | \[ (?&BALANCED_EXPR) \] )
             ) *                       
-         ) (?{ push @subst, { pos => $start, len => -$start+pos, line => $line }; })
+         ) (?{ push @subst, { pos => $start, len => -$start+pos, line => $line, start_line => $start_line }; })
       
       # Track what line we're on
       | \n     (?{ $line++ })
@@ -448,7 +451,17 @@ sub _parse_code_block($self, $text, $file=undef, $orig_line=undef) {
             push @subst, { pos => pos, len => 0, line => $line, colgroup => undef };
         })
    }xg;
-   
+
+   # The "${{" notation is specific to cpppp, so if one was not parsed as an
+   # expression then it wasn't closed before the end of this block of template
+   # lines.  (an expression can span lines, but not a '##' line or POD)
+   my %subst_pos= map +($_->{pos} => 1), grep !exists $_->{colgroup}, @subst;
+   while ($text =~ /\$\{\{/g) {
+      next if $subst_pos{$-[0]};
+      my $at_line= ($orig_line || 1) + (()= substr($text, 0, $-[0]) =~ /\n/g);
+      croak "Unterminated '\${{' at ".($file // '(scalar)')." line $at_line";
+   }
+
    my $prev_eval;
    for my $s (@subst) {
       if (exists $s->{colgroup}) {
@@ -482,7 +495,7 @@ sub _parse_code_block($self, $text, $file=undef, $orig_line=undef) {
       else { # Perl expression
          my $expr= substr($text, $s->{pos}, $s->{len});
          # Special case: ${{  }} notation is a shortcut for @{[do{ ... }]}
-         $expr =~ s/^ \$\{\{ (.*) \}\} $/$1/x;
+         $expr =~ s/^ \$\{\{ (.*) \}\} $/$1/xs;
          # When not inside a string, ${foo} becomes ambiguous with ${foo()}
          $expr =~ s/^ ([\$\@]) \{ ([\w_]+) \} /$1$2/x;
          $s->{eval}= $expr;
