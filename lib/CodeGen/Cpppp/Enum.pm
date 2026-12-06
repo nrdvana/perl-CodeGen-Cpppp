@@ -81,14 +81,16 @@ sub new {
    # list of attributes, or hashref of attributes, or arrayref of values attribute
    my %attrs= @_ != 1? @_
       : ref $_[0] eq 'HASH'? %{$_[0]}
-      : ref $_[0] eq 'ARRAY'? ( values => $_[0] );
+      : ref $_[0] eq 'ARRAY'? ( values => $_[0] )
+      : croak "Expected attribute list, hashref of attributes, or arrayref of values";
    my $self= bless {}, $class;
    # apply num_format first because it affects set_values
    $self->num_format(delete $attrs{num_format})
       if exists $attrs{num_format};
-   $self->$_(delete $attrs{$_}) for keys %attrs;
-   carp 'Unknown attributes provided to Enum constructor: '.join(', ', keys %attrs)
-      if keys %attrs;
+   my @unknown= grep !$self->can($_), keys %attrs;
+   croak 'Unknown attributes provided to Enum constructor: '.join(', ', sort @unknown)
+      if @unknown;
+   $self->$_($attrs{$_}) for keys %attrs;
    return $self;
 }
 
@@ -150,19 +152,21 @@ sub prefix($self, @val) {
 }
 
 sub longest_common_prefix($self) {
-   my $prefix= '';
+   my $prefix;
    for (@{$self->{values} || []}) {
       if (!defined $prefix) {
+         # everything up to the final '_'
          ($prefix)= ($_->[0] =~ /^(.*_|)/);
       }
       else {
+         # remove one '_'-delimited word at a time until it matches
          while (substr($_->[0], 0, length $prefix) ne $prefix) {
             ($prefix)= ($prefix =~ /^(.*_|)./);
          }
       }
       last unless length $prefix;
-   };
-   return $prefix;
+   }
+   return $prefix // '';
 }
 
 sub macro_prefix($self, @val) {
@@ -228,8 +232,11 @@ sub indent($self, @val) {
    $self->{indent} // '   ';
 }
 
-sub _current_indent {
-   $CodeGen::Cpppp::INDENT // shift->indent;
+# An indent configured on this object takes priority, followed by the indent of
+# the template that is currently interpolating a value, if any.
+sub _current_indent($self) {
+   no warnings 'once';
+   $self->{indent} // $CodeGen::Cpppp::indent // '   ';
 }
 
 sub num_format($self, @val) {
@@ -417,12 +424,25 @@ sub generate_declaration($self, %options) {
    return join "\n", $self->_generate_declaration_macros(\%options);
 }
 
-sub _generate_declaration_macros($self, $options) {
+# Returns a list of [ $full_name, $short_name, $value_expr ] for each value.
+# If the user specified a prefix, the names in ->values are the short names.
+# Otherwise the names in ->values are the full names, and the short names are
+# found by removing the longest common prefix.
+sub _names($self) {
    my @vals= $self->values;
-   my $name_width= max map length($_->[0]), @vals;
-   my $prefix= $self->macro_prefix;
-   my $fmt= "#define $prefix%-${name_width}s %s";
-   return map sprintf($fmt, $_->[0], $_->[1]), @vals;
+   if (defined $self->{prefix} || defined $self->{macro_prefix}) {
+      my $prefix= $self->macro_prefix;
+      return map [ $prefix.$_->[0], $_->[0], $_->[1] ], @vals;
+   } else {
+      my $n= length $self->longest_common_prefix;
+      return map [ $_->[0], substr($_->[0], $n), $_->[1] ], @vals;
+   }
+}
+
+sub _generate_declaration_macros($self, $options) {
+   my @names= $self->_names;
+   my $name_width= max map length($_->[0]), @names;
+   return map sprintf("#define %-${name_width}s %s", $_->[0], $_->[2]), @names;
 }
 
 =head2 generate_static_tables
@@ -441,8 +461,7 @@ sub generate_static_tables($self, %options) {
 }
 
 sub _generate_enum_table($self, $options) {
-   my $prefix= $self->prefix;
-   my @names= map $prefix . $_->[0], $self->values;
+   my @names= map $_->[0], $self->_names;
    my $name_width= max map length, @names;
    my $indent= $self->_current_indent;
    my $fmt= $indent.$indent.'{ "%s",%*s %s },';
@@ -471,17 +490,19 @@ sub generate_lookup_by_value($self, %options) {
 }
 
 sub _generate_lookup_by_value_switch($self, $options) {
-   my @vals= $self->values;
-   my $name_width= max map length($_->[0]), @vals;
-   my $info= $self->_analysis;
+   my @names= $self->_names;
+   my $name_width= max map length($_->[0]), @names;
    my $val_variable= 'value';
-   my $prefix= $self->macro_prefix;
    my $enum_table= $self->value_table_var;
    # Generate a switch() table to look them up
    my @code= "switch ($val_variable) {";
-   my $fmt=  "case $prefix%s:%*s return ${enum_table}[%d].name;";
-   for (0..$#vals) {
-      push @code, sprintf($fmt, $vals[$_][0], $name_width - length($vals[$_][0]), '', $_);
+   my $fmt=  "case %s:%*s return ${enum_table}[%d].name;";
+   # A value can only appear in the switch once.  When several names share a
+   # value, the first name is the one returned.
+   my %seen;
+   for (0..$#names) {
+      next if $seen{$names[$_][2]}++;
+      push @code, sprintf($fmt, $names[$_][0], $name_width - length($names[$_][0]), '', $_);
    }
    push @code, 'default: return NULL;', '}';
    return @code;
@@ -495,109 +516,193 @@ Return lines of code that take a name in a variable C<str>, C<len> bytes long,
 and store the enum value for that name into a variable C<value_out> and then
 return true (if found) or false if not found.
 
+The code declares a variable C<test_el> which holds the index of the matching
+row of the value table, or -1 if there was no match.  The string does not need
+to be NUL-terminated.  The code uses C<memcmp> from C<string.h>, and with the
+C<caseless> option, C<toupper> or C<tolower> from C<ctype.h> and the type
+C<size_t>.
+
+Options:
+
+=over
+
+=item return
+
+Pass a false value to omit the final C<return> statement, so that the code can
+be placed in the middle of a function.  Your code can then test whether
+C<< test_el >= 0 >>.
+
+=item idx_var
+
+Name of the variable to declare for the index of the matching row.  Default
+C<test_el>.  You need to change this in order to use more than one lookup in
+the same C scope.
+
+=item value_var
+
+Name of a variable which receives the enum value on a successful match.
+The default is to store the value to C<*value_out> if that pointer is not NULL.
+
+=item caseless
+
+Match names case-insensitively.  It is an error if two names differ only by
+case, unless they have the same value.  The string is first copied to a buffer
+while converting it to the case of the enum's names, so the lookup is most
+efficient when the names are entirely upper case or entirely lower case.
+
+=item prefixless
+
+Also match names which lack the L</prefix>.  It is an error if a name without
+its prefix is the same as some other name, unless they have the same value.
+
+=item str_ptr
+
+Name of the variable holding the string.  Default C<str>.
+
+=item len_var
+
+Name of the variable holding the length of the string.  Default C<len>.
+
+=back
+
 =cut
 
 sub generate_lookup_by_name($self, %options) {
-   return join "\n", $self->_generate_lookup_by_name_switch(\%options);
+   my @code= $self->_generate_lookup_by_name_switch(\%options);
+   push @code, 'return '.($options{idx_var} // 'test_el').' >= 0;'
+      if $options{return} // 1;
+   return join "\n", @code;
 }
 
 sub _generate_lookup_by_name_switch($self, $options) {
-   my @vals= $self->values;
-   my $info= $self->_analysis;
+   my @names= $self->_names;
    my $caseless= $options->{caseless};
    my $prefixless= $options->{prefixless};
-   my $prefixlen= length($self->macro_prefix);
    my $indent= $self->_current_indent;
    my $len_var= $options->{len_var} // 'len';
    my $str_ptr= $options->{str_ptr} // 'str';
    my $enum_table= $self->value_table_var;
-   my $strcmp= $caseless? "strcasecmp" : "strcmp";
-   my $idx_type= @vals <= 0x7F? 'int8_t'
-      : @vals <= 0x7FFF? 'int16_t'
-      : @vals <= 0x7FFFFFFF? 'int32_t'
-      : 'int64_t';
-   my @search_set;
-   for (0..$#vals) {
-      push @search_set, [ $self->macro_prefix . $vals[$_][0], $_ ];
-      push @search_set, [ $vals[$_][0], -$_ ] if $prefixless;
+   my $idx_var= $options->{idx_var} // 'test_el';
+   my ($ofs_var, $pos_var, $buf_var)= map $idx_var.$_, qw( _ofs _pos _buf );
+   # For caseless matching, the input gets copied to a buffer in a single case
+   # so that each character is only converted once.  If the names of the enum
+   # are entirely one case, convert to that so the buffer can be compared to
+   # the name with memcmp.  Else convert to lowercase and compare to the name
+   # one character at a time.  These match C's tolower/toupper in the C locale.
+   my ($norm, $c_norm, $names_are_normalized);
+   if ($caseless) {
+      my $all_names= join '', map $_->[0], @names;
+      if ($all_names !~ /[a-z]/) {
+         ($norm, $c_norm, $names_are_normalized)= (sub { $_[0] =~ tr/a-z/A-Z/r }, 'toupper', 1);
+      } else {
+         ($norm, $c_norm, $names_are_normalized)= (sub { $_[0] =~ tr/A-Z/a-z/r }, 'tolower', $all_names !~ /[A-Z]/);
+      }
    }
+   my $value_var= $options->{value_var};
+   # Each element of the search set is [ $string, $table_idx, $offset_within_table_name ]
+   my (@search_set, %seen, $have_ofs);
+   for (0..$#names) {
+      push @search_set, [ $names[$_][0], $_, 0 ];
+   }
+   if ($prefixless) {
+      for (0..$#names) {
+         my $ofs= length($names[$_][0]) - length($names[$_][1]);
+         push @search_set, [ $names[$_][1], $_, $ofs ]
+            if $ofs && length $names[$_][1];
+      }
+   }
+   # A string can only resolve to one element.  If two strings are the same
+   # (after ignoring case or prefix) then that is only allowed if they are
+   # aliases for the same value, and then the first one wins.
+   @search_set= grep {
+      my $prev= $seen{$norm? $norm->($_->[0]) : $_->[0]} //= $_;
+      croak "Name '$_->[0]' (for $names[$_->[1]][0]) is ambiguous with '$prev->[0]'"
+         . " (for $names[$prev->[1]][0]), and they have different values"
+         if $names[$prev->[1]][2] ne $names[$_->[1]][2];
+      $prev == $_
+   } @search_set;
+   $have_ofs= grep $_->[2], @search_set;
    my %by_len;
    for (@search_set) {
       push @{ $by_len{length $_->[0]} }, $_;
    }
-   my $longest= max(keys %by_len);
+   my @lengths= sort { $a <=> $b } keys %by_len;
    my @code= (
-      "$idx_type test_el= 0;",
-      ("char str_buf[$longest+1];")x!!$caseless,
+      "int $idx_var= 0".($have_ofs? ", $ofs_var= 0" : '').";",
+      ($caseless? (
+         "char ${buf_var}[$lengths[-1]];",
+         "size_t $pos_var;",
+         "for ($pos_var= 0; $pos_var < $len_var && $pos_var < $lengths[-1]; $pos_var++)",
+         "${indent}${buf_var}[$pos_var]= $c_norm((unsigned char) ${str_ptr}[$pos_var]);",
+      ) : ()),
       "switch ($len_var) {",
    );
-   # Generate one binary decision tree for each string length
-   for (sort { $a <=> $b } keys %by_len) {
-      my %pivot_pos;
-      my @split_expr= $self->_binary_split($by_len{$_}, $caseless, $caseless? 'str_buf' : $str_ptr, \%pivot_pos);
+   # Generate one binary decision tree for each string length.  Each 'case' is
+   # a block which is followed by 'if (0)' so that when the block finishes,
+   # execution skips over the remaining 'case' blocks and lands on the string
+   # comparison which follows the last one.
+   for (@lengths) {
+      my @split_expr= $self->_binary_split($by_len{$_}, $norm, $caseless? $buf_var : $str_ptr, $idx_var);
       push @code,
-         "case $_:",
-         ($caseless? (
-            map "${indent}str_buf[$_]= tolower(${str_ptr}[$_]);",
-               sort { $a <=> $b } keys %pivot_pos
-         ) : ()),
+         "case $_: {",
          (map "$indent$_", @split_expr),
-         "${indent}break;",
+         ($_ == $lengths[-1]? "}" : "} if (0)");
    }
+   # The decision tree only chose the one element which could match.
+   # Now verify the whole string.  The 'else' of that comparison is the same
+   # code as an unknown length.  The length of the name in the table is already
+   # known to equal the length of the string, so the comparison never needs to
+   # read the byte following the string, and the string does not need to be
+   # NUL-terminated.
+   my $name_expr= "${enum_table}[$idx_var].name".($have_ofs? " + $ofs_var" : '');
+   push @code, !$caseless? (
+      "${indent}if (memcmp($str_ptr, $name_expr, $len_var) == 0) {",
+   ) : $names_are_normalized? (
+      "${indent}if (memcmp($buf_var, $name_expr, $len_var) == 0) {",
+   ) : (
+      # There isn't a portable caseless comparison function, so use a loop.
+      "${indent}for ($pos_var= 0; $pos_var < $len_var; $pos_var++)",
+      "${indent}${indent}if (${buf_var}[$pos_var]"
+         ." != $c_norm((unsigned char) (${name_expr})[$pos_var])) break;",
+      "${indent}if ($pos_var == $len_var) {",
+   );
    push @code,
+      (defined $value_var
+         ? "${indent}${indent}$value_var= ${enum_table}[$idx_var].value;"
+         : "${indent}${indent}if (value_out) *value_out= ${enum_table}[$idx_var].value;"
+      ),
+      "${indent}} else",
       "default:",
-      "${indent}return false;",
+      "${indent}$idx_var= -1;",
       "}";
-   # If allowing prefixless match, some test_el will be negative, meaning to
-   # test str+prefixlen
-   if ($prefixless) {
-      push @code,
-         "if (test_el < 0) {",
-         "${indent}if ($strcmp($str_ptr, ${enum_table}[-test_el].name + $prefixlen) == 0) {",
-         "${indent}${indent}if (value_out) *value_out= ${enum_table}[-test_el].value;",
-         "${indent}${indent}return true;",
-         "${indent}}",
-         "${indent}return false;",
-         "}";
-   }
-   push @code,
-      "if ($strcmp($str_ptr, ${enum_table}[test_el].name) == 0) {",
-      "${indent}if (value_out) *value_out= ${enum_table}[test_el].value;",
-      "${indent}return true;",
-      "}",
-      "return false;";
    return @code;
 }
 
-sub _binary_split($self, $vals, $caseless, $str_var, $pivot_pos) {
+# $vals is a list of [ $string, $table_idx, $offset ] all having the same length
+# of string.  $norm is an optional coderef that normalizes the case of a string,
+# when the characters of $str_var have been normalized the same way.
+sub _binary_split($self, $vals, $norm, $str_var, $idx_var='test_el') {
    # Stop at length 1
-   return qq{test_el= $vals->[0][1];}
+   return "$idx_var= $vals->[0][1];".($vals->[0][2]? " ${idx_var}_ofs= $vals->[0][2];" : '')
       if @$vals == 1;
    # Find a character comparison that splits the list roughly in half.
    my $goal= .5 * scalar @$vals;
    # Test every possible character and keep track of the best.
    my ($best_i, $best_ch, $best_less);
    for (my $i= 0; $i < length $vals->[0][0]; ++$i) {
-      if (!$caseless) {
-         for my $ch (uniqstr map substr($_->[0], $i, 1), @$vals) {
-            my @less= grep substr($_->[0], $i, 1) lt $ch, @$vals;
-            ($best_i, $best_ch, $best_less)= ($i, $ch, \@less)
-               if !defined $best_i || abs($goal - @less) < abs($goal - @$best_less);
-         }
-      } else {
-         for my $ch (uniqstr map lc substr($_->[0], $i, 1), @$vals) {
-            my @less= grep +(lc(substr($_->[0], $i, 1)) lt $ch), @$vals;
-            ($best_i, $best_ch, $best_less)= ($i, $ch, \@less)
-               if !defined $best_i || abs($goal - @less) < abs($goal - @$best_less);
-         }
+      my @chars= map substr($_->[0], $i, 1), @$vals;
+      @chars= map $norm->($_), @chars if $norm;
+      for my $ch (uniqstr @chars) {
+         my @less= map $vals->[$_], grep $chars[$_] lt $ch, 0..$#chars;
+         ($best_i, $best_ch, $best_less)= ($i, $ch, \@less)
+            if !defined $best_i || abs($goal - @less) < abs($goal - @$best_less);
       }
    }
-   $pivot_pos->{$best_i}++; # inform caller of which chars were used
    # Binary split the things less than the pivot character
-   my @less_src= $self->_binary_split($best_less, $caseless, $str_var, $pivot_pos);
+   my @less_src= $self->_binary_split($best_less, $norm, $str_var, $idx_var);
    # Binary split the things greater-or-equal to the pivot character
    my %less= map +($_->[0] => 1), @$best_less;
-   my @ge_src= $self->_binary_split([ grep !$less{$_->[0]}, @$vals ], $caseless, $str_var, $pivot_pos);
+   my @ge_src= $self->_binary_split([ grep !$less{$_->[0]}, @$vals ], $norm, $str_var, $idx_var);
    my $indent= $self->_current_indent;
    return (
       "if (${str_var}[$best_i] < '$best_ch') {",
