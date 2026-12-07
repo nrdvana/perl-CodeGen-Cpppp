@@ -62,14 +62,13 @@ const unsigned short thing_by_value[] = {
 #define CPPPP_ENUM_FIND
 #include <stddef.h>
 #include <string.h>
-#include <ctype.h>
 /* Binary search of a table of 'count' structs of size 'stride', for the one
  * whose field at 'key_ofs' matches the 'key_len' bytes at 'key'.
  * 'order' lists the rows of the table in the order being searched, or is NULL
  * if the table itself is in that order.
  * The low byte of key_type describes the field:
  *   0: pointer to a NUL-terminated name
- *   1: same, compared ignoring case
+ *   1: same, compared ignoring the case of ASCII letters
  *   2: signed integer of size key_len
  *   3: unsigned integer of size key_len
  * The remaining bits of key_type (key_type >> 8) are a number of bytes to
@@ -86,6 +85,7 @@ static int cpppp_enum_find(const void *table, size_t stride, size_t count,
    int cmp, type= key_type & 0xFF;
    #define CPPPP_ENUM_CMP(T) { T a, b; memcpy(&a, key, sizeof a); \
       memcpy(&b, rec, sizeof b); cmp= a < b? -1 : a > b; }
+   #define CPPPP_ENUM_UPPER(c) ((c) >= 'a' && (c) <= 'z'? (c) - 32 : (c))
    while (lo < hi) {
       mid= (lo + hi) / 2;
       row= order? order[mid] : mid;
@@ -106,7 +106,7 @@ static int cpppp_enum_find(const void *table, size_t stride, size_t count,
          name= *(const char * const *) rec + skip;
          for (pos= 0, cmp= 0; !cmp && pos < key_len; pos++)
             cmp= !name[pos]? 1
-               : type? toupper((unsigned char) str[pos]) - toupper((unsigned char) name[pos])
+               : type? CPPPP_ENUM_UPPER((unsigned char) str[pos]) - CPPPP_ENUM_UPPER((unsigned char) name[pos])
                : (unsigned char) str[pos] - (unsigned char) name[pos];
          if (!cmp && name[key_len])
             cmp= -1;
@@ -119,6 +119,7 @@ static int cpppp_enum_find(const void *table, size_t stride, size_t count,
          return (int) row;
    }
    #undef CPPPP_ENUM_CMP
+   #undef CPPPP_ENUM_UPPER
    return -1;
 }
 @end
@@ -248,14 +249,13 @@ generated_c_ok('helper section',
    expect => <<'C',
 #include <stddef.h>
 #include <string.h>
-#include <ctype.h>
 /* Binary search of a table of 'count' structs of size 'stride', for the one
  * whose field at 'key_ofs' matches the 'key_len' bytes at 'key'.
  * 'order' lists the rows of the table in the order being searched, or is NULL
  * if the table itself is in that order.
  * The low byte of key_type describes the field:
  *   0: pointer to a NUL-terminated name
- *   1: same, compared ignoring case
+ *   1: same, compared ignoring the case of ASCII letters
  *   2: signed integer of size key_len
  *   3: unsigned integer of size key_len
  * The remaining bits of key_type (key_type >> 8) are a number of bytes to
@@ -272,6 +272,7 @@ int cpppp_enum_find(const void *table, size_t stride, size_t count,
    int cmp, type= key_type & 0xFF;
    #define CPPPP_ENUM_CMP(T) { T a, b; memcpy(&a, key, sizeof a); \
       memcpy(&b, rec, sizeof b); cmp= a < b? -1 : a > b; }
+   #define CPPPP_ENUM_UPPER(c) ((c) >= 'a' && (c) <= 'z'? (c) - 32 : (c))
    while (lo < hi) {
       mid= (lo + hi) / 2;
       row= order? order[mid] : mid;
@@ -292,7 +293,7 @@ int cpppp_enum_find(const void *table, size_t stride, size_t count,
          name= *(const char * const *) rec + skip;
          for (pos= 0, cmp= 0; !cmp && pos < key_len; pos++)
             cmp= !name[pos]? 1
-               : type? toupper((unsigned char) str[pos]) - toupper((unsigned char) name[pos])
+               : type? CPPPP_ENUM_UPPER((unsigned char) str[pos]) - CPPPP_ENUM_UPPER((unsigned char) name[pos])
                : (unsigned char) str[pos] - (unsigned char) name[pos];
          if (!cmp && name[key_len])
             cmp= -1;
@@ -305,6 +306,7 @@ int cpppp_enum_find(const void *table, size_t stride, size_t count,
          return (int) row;
    }
    #undef CPPPP_ENUM_CMP
+   #undef CPPPP_ENUM_UPPER
    return -1;
 }
 @end
@@ -623,6 +625,13 @@ subtest options => sub {
         'if (i >= 0) v= t_value_table[i].value;',
       ],
       'inline lookup with named variables' );
+
+   # No index by value when that lookup is disabled
+   $e= bsearch_enum(lookup_by_value => 0, values => [ [ T_b => 5 ], [ T_a => 9 ] ]);
+   unlike( $e->generate_static_tables, qr/by_value/, 'no value index without lookup_by_value' );
+   like( dies { $e->generate_lookup_by_value }, qr/disabled/, 'generate_lookup_by_value dies' );
+   like( bsearch_enum(values => [ [ T_b => 5 ], [ T_a => 9 ] ])->generate_static_tables, qr/by_value/,
+      'value index by default' );
 
    like( dies { CodeGen::Cpppp::Enum->new(algorithm => 'quantum', values => ['A'])->generate_lookup_by_name },
       qr/algorithm/i, 'unknown algorithm' );

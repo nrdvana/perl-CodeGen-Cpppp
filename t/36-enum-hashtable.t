@@ -46,15 +46,14 @@ const unsigned short thing_name_hash[] = {
 #define CPPPP_ENUM_HASH_FIND
 #include <stddef.h>
 #include <stdint.h>
-#include <ctype.h>
 /* Find the 'len' bytes at 'str' among the names of a table of 'count' structs
  * of size 'stride' whose first field is a pointer to a NUL-terminated name,
  * using a perfect hash table generated for those names.
  * 'hash' is: multiplier, bucket mask, slot mask, displacement of each bucket,
  * and then the slots.  A slot is a row number, or a row number plus 'count'
  * if the string is that row's name without its prefix, or larger if empty.
- * The low byte of key_type is 1 to ignore case, and the remaining bits
- * (key_type >> 8) are the length of the prefix.
+ * The low byte of key_type is 1 to ignore the case of ASCII letters, and the
+ * remaining bits (key_type >> 8) are the length of the prefix.
  * The hash is h * multiplier + c for each character (as in D. J. Bernstein's
  * "djb2") finished with the mixing function of A. Appleby's MurmurHash3, and
  * the table is built by the "hash and displace" method of R. Pagh.
@@ -67,9 +66,13 @@ static int cpppp_enum_hash_find(const void *table, size_t stride, size_t count,
    size_t pos, row, skip= 0;
    const char *name;
    int fold= key_type & 0xFF;
+   unsigned c, n;
    uint32_t h= (uint32_t) len;
-   for (pos= 0; pos < len; pos++)
-      h= h * hash[0] + (unsigned char)(fold? toupper((unsigned char) str[pos]) : str[pos]);
+   #define CPPPP_ENUM_UPPER(c) ((c) - 'a' < 26u? (c) - 32 : (c))
+   for (pos= 0; pos < len; pos++) {
+      c= (unsigned char) str[pos];
+      h= h * hash[0] + (fold? CPPPP_ENUM_UPPER(c) : c);
+   }
    h ^= h >> 16;
    h *= 0x85EBCA6BU;
    h ^= h >> 13;
@@ -83,11 +86,13 @@ static int cpppp_enum_hash_find(const void *table, size_t stride, size_t count,
          return -1;
    }
    name= *(const char * const *)((const char *) table + row * stride) + skip;
-   for (pos= 0; pos < len; pos++)
-      if (!name[pos] || (fold
-            ? toupper((unsigned char) str[pos]) != toupper((unsigned char) name[pos])
-            : str[pos] != name[pos]))
+   for (pos= 0; pos < len; pos++) {
+      c= (unsigned char) str[pos];
+      n= (unsigned char) name[pos];
+      if (!n || (c != n && (!fold || CPPPP_ENUM_UPPER(c) != CPPPP_ENUM_UPPER(n))))
          return -1;
+   }
+   #undef CPPPP_ENUM_UPPER
    return name[len]? -1 : (int) row;
 }
 @end
@@ -211,15 +216,14 @@ generated_c_ok('helper section',
    expect => <<'C',
 #include <stddef.h>
 #include <stdint.h>
-#include <ctype.h>
 /* Find the 'len' bytes at 'str' among the names of a table of 'count' structs
  * of size 'stride' whose first field is a pointer to a NUL-terminated name,
  * using a perfect hash table generated for those names.
  * 'hash' is: multiplier, bucket mask, slot mask, displacement of each bucket,
  * and then the slots.  A slot is a row number, or a row number plus 'count'
  * if the string is that row's name without its prefix, or larger if empty.
- * The low byte of key_type is 1 to ignore case, and the remaining bits
- * (key_type >> 8) are the length of the prefix.
+ * The low byte of key_type is 1 to ignore the case of ASCII letters, and the
+ * remaining bits (key_type >> 8) are the length of the prefix.
  * The hash is h * multiplier + c for each character (as in D. J. Bernstein's
  * "djb2") finished with the mixing function of A. Appleby's MurmurHash3, and
  * the table is built by the "hash and displace" method of R. Pagh.
@@ -232,9 +236,13 @@ int cpppp_enum_hash_find(const void *table, size_t stride, size_t count,
    size_t pos, row, skip= 0;
    const char *name;
    int fold= key_type & 0xFF;
+   unsigned c, n;
    uint32_t h= (uint32_t) len;
-   for (pos= 0; pos < len; pos++)
-      h= h * hash[0] + (unsigned char)(fold? toupper((unsigned char) str[pos]) : str[pos]);
+   #define CPPPP_ENUM_UPPER(c) ((c) - 'a' < 26u? (c) - 32 : (c))
+   for (pos= 0; pos < len; pos++) {
+      c= (unsigned char) str[pos];
+      h= h * hash[0] + (fold? CPPPP_ENUM_UPPER(c) : c);
+   }
    h ^= h >> 16;
    h *= 0x85EBCA6BU;
    h ^= h >> 13;
@@ -248,11 +256,13 @@ int cpppp_enum_hash_find(const void *table, size_t stride, size_t count,
          return -1;
    }
    name= *(const char * const *)((const char *) table + row * stride) + skip;
-   for (pos= 0; pos < len; pos++)
-      if (!name[pos] || (fold
-            ? toupper((unsigned char) str[pos]) != toupper((unsigned char) name[pos])
-            : str[pos] != name[pos]))
+   for (pos= 0; pos < len; pos++) {
+      c= (unsigned char) str[pos];
+      n= (unsigned char) name[pos];
+      if (!n || (c != n && (!fold || CPPPP_ENUM_UPPER(c) != CPPPP_ENUM_UPPER(n))))
          return -1;
+   }
+   #undef CPPPP_ENUM_UPPER
    return name[len]? -1 : (int) row;
 }
 @end

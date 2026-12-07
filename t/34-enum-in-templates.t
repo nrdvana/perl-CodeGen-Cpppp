@@ -271,7 +271,7 @@ int shape_of(const char *s, size_t n) {
   char test_el_buf[12];
   size_t test_el_pos;
   for (test_el_pos= 0; test_el_pos < n && test_el_pos < 12; test_el_pos++)
-    test_el_buf[test_el_pos]= tolower((unsigned char) s[test_el_pos]);
+    test_el_buf[test_el_pos]= ((unsigned char)(s[test_el_pos] - 'A') < 26? s[test_el_pos] + 32 : s[test_el_pos]);
   switch (n) {
   case 3: {
     test_el= 2; test_el_ofs= 6;
@@ -293,8 +293,10 @@ int shape_of(const char *s, size_t n) {
       test_el= 1;
     }
   }
-    for (test_el_pos= 0; test_el_pos < n; test_el_pos++)
-      if (test_el_buf[test_el_pos] != tolower((unsigned char) (shape_value_table[test_el].name + test_el_ofs)[test_el_pos])) break;
+    for (test_el_pos= 0; test_el_pos < n; test_el_pos++) {
+      char test_el_ch= (shape_value_table[test_el].name + test_el_ofs)[test_el_pos];
+      if (test_el_buf[test_el_pos] != test_el_ch && (test_el_buf[test_el_pos] != test_el_ch + 32 || (unsigned char)(test_el_ch - 'A') >= 26)) break;
+    }
     if (test_el_pos == n) {
       shape= shape_value_table[test_el].value;
     } else
@@ -313,7 +315,7 @@ int configure(const char *color_str, const char *mode_str) {
   char color_idx_buf[15];
   size_t color_idx_pos;
   for (color_idx_pos= 0; color_idx_pos < color_len && color_idx_pos < 15; color_idx_pos++)
-    color_idx_buf[color_idx_pos]= toupper((unsigned char) color_str[color_idx_pos]);
+    color_idx_buf[color_idx_pos]= ((unsigned char)(color_str[color_idx_pos] - 'a') < 26? color_str[color_idx_pos] - 32 : color_str[color_idx_pos]);
   switch (color_len) {
   case 3: {
     color_idx= 0; color_idx_ofs= 6;

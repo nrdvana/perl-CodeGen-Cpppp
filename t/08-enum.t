@@ -187,7 +187,7 @@ bool thing_parse(const char *str, size_t len, int *value_out) {
    char test_el_buf[8];
    size_t test_el_pos;
    for (test_el_pos= 0; test_el_pos < len && test_el_pos < 8; test_el_pos++)
-      test_el_buf[test_el_pos]= toupper((unsigned char) str[test_el_pos]);
+      test_el_buf[test_el_pos]= ((unsigned char)(str[test_el_pos] - 'a') < 26? str[test_el_pos] - 32 : str[test_el_pos]);
    switch (len) {
    case 7: {
       if (test_el_buf[6] < 'B') {
@@ -253,7 +253,7 @@ bool thing_parse(const char *str, size_t len, int *value_out) {
    char test_el_buf[7];
    size_t test_el_pos;
    for (test_el_pos= 0; test_el_pos < len && test_el_pos < 7; test_el_pos++)
-      test_el_buf[test_el_pos]= tolower((unsigned char) str[test_el_pos]);
+      test_el_buf[test_el_pos]= ((unsigned char)(str[test_el_pos] - 'A') < 26? str[test_el_pos] + 32 : str[test_el_pos]);
    switch (len) {
    case 7: {
       if (test_el_buf[6] < 'b') {
@@ -316,7 +316,7 @@ bool thing_parse(const char *str, size_t len, int *value_out) {
    char test_el_buf[8];
    size_t test_el_pos;
    for (test_el_pos= 0; test_el_pos < len && test_el_pos < 8; test_el_pos++)
-      test_el_buf[test_el_pos]= tolower((unsigned char) str[test_el_pos]);
+      test_el_buf[test_el_pos]= ((unsigned char)(str[test_el_pos] - 'A') < 26? str[test_el_pos] + 32 : str[test_el_pos]);
    switch (len) {
    case 7: {
       if (test_el_buf[6] < 'b') {
@@ -328,8 +328,10 @@ bool thing_parse(const char *str, size_t len, int *value_out) {
    case 8: {
       test_el= 2;
    }
-      for (test_el_pos= 0; test_el_pos < len; test_el_pos++)
-         if (test_el_buf[test_el_pos] != tolower((unsigned char) (thing_value_table[test_el].name)[test_el_pos])) break;
+      for (test_el_pos= 0; test_el_pos < len; test_el_pos++) {
+         char test_el_ch= (thing_value_table[test_el].name)[test_el_pos];
+         if (test_el_buf[test_el_pos] != test_el_ch && (test_el_buf[test_el_pos] != test_el_ch + 32 || (unsigned char)(test_el_ch - 'A') >= 26)) break;
+      }
       if (test_el_pos == len) {
          if (value_out) *value_out= thing_value_table[test_el].value;
       } else

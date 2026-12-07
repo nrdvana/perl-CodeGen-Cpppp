@@ -261,9 +261,22 @@ sub max_waste_factor($self, @val) {
 
 Default for the C<caseless> option of L</generate_lookup_by_name>.
 
+Only the case of the ASCII letters is ignored, regardless of the locale of the
+program.  The decision trees, sorted tables and hash tables are built from the
+names when the code is generated, so the comparison at runtime has to follow
+the same rules they were built with.
+
 =head2 prefixless
 
 Default for the C<prefixless> option of L</generate_lookup_by_name>.
+
+=head2 lookup_by_value
+
+Boolean, default true.  Set this to false if you only look up values by name.
+Then L</generate_static_tables> omits anything that only serves a lookup by
+value, and L</generate_lookup_by_value> dies.  This is also appropriate when
+the real values come from C headers and aren't known to this object, since the
+generated lookup depends on knowing which values are equal and their order.
 
 =head2 helper_section
 
@@ -285,6 +298,11 @@ sub caseless($self, @val) {
 sub prefixless($self, @val) {
    if (@val) { $self->{prefixless}= $val[0]; return $self }
    $self->{prefixless}
+}
+
+sub lookup_by_value($self, @val) {
+   if (@val) { $self->{lookup_by_value}= $val[0]; return $self }
+   $self->{lookup_by_value} // 1
 }
 
 sub helper_section($self, @val) {
@@ -573,6 +591,8 @@ the implementation returns NULL if this value does not have a name.
 =cut
 
 sub generate_lookup_by_value($self, %options) {
+   croak "Lookup by value is disabled by attribute 'lookup_by_value'"
+      unless $self->lookup_by_value;
    return join "\n", $self->_algorithm eq 'bsearch'
       ? $self->_generate_lookup_by_value_bsearch(\%options)
       : $self->_generate_lookup_by_value_switch(\%options);
@@ -608,8 +628,7 @@ return true (if found) or false if not found.
 The code declares a variable C<test_el> which holds the index of the matching
 row of the value table, or -1 if there was no match.  The string does not need
 to be NUL-terminated.  For algorithm C<switch>, the code uses C<memcmp> from
-C<string.h>, and with the C<caseless> option, C<toupper> or C<tolower> from
-C<ctype.h> and the type C<size_t>.
+C<string.h>, and with the C<caseless> option, the type C<size_t>.
 
 Options:
 
@@ -677,15 +696,21 @@ sub _name_search_info($self, $options) {
    # so that each character is only converted once.  If the names of the enum
    # are entirely one case, convert to that so the buffer can be compared
    # directly to the name.  Else convert to lowercase and also convert each
-   # character of the name.  These match C's tolower/toupper in the C locale.
+   # character of the name.  The conversion only applies to ASCII letters, so
+   # that the code generated here doesn't depend on the locale at runtime.
    if ($info{caseless}) {
       my $all_names= join '', map $_->[0], @names;
-      if ($all_names !~ /[a-z]/) {
-         @info{qw( norm c_norm names_are_normalized )}=
-            (sub { $_[0] =~ tr/a-z/A-Z/r }, 'toupper', 1);
+      # Convert to whichever case is most common in the names, so that the
+      # final comparison usually finds the characters equal without needing
+      # to convert the name.
+      if (($all_names =~ tr/A-Z//) >= ($all_names =~ tr/a-z//)) {
+         @info{qw( norm c_norm c_differs names_are_normalized )}=
+            (sub { $_[0] =~ tr/a-z/A-Z/r }, \&_c_ascii_upper, \&_c_differs_from_upper,
+             $all_names !~ /[a-z]/);
       } else {
-         @info{qw( norm c_norm names_are_normalized )}=
-            (sub { $_[0] =~ tr/A-Z/a-z/r }, 'tolower', $all_names !~ /[A-Z]/);
+         @info{qw( norm c_norm c_differs names_are_normalized )}=
+            (sub { $_[0] =~ tr/A-Z/a-z/r }, \&_c_ascii_lower, \&_c_differs_from_lower,
+             $all_names !~ /[A-Z]/);
       }
    }
    my $norm= $info{norm};
@@ -718,6 +743,16 @@ sub _name_search_info($self, $options) {
    \%info;
 }
 
+# C expressions which convert a char to upper or lower case by the ASCII rules,
+# regardless of locale.
+sub _c_ascii_upper($c) { "((unsigned char)($c - 'a') < 26? $c - 32 : $c)" }
+sub _c_ascii_lower($c) { "((unsigned char)($c - 'A') < 26? $c + 32 : $c)" }
+# C expressions which are true if char $c, already converted to upper (or lower)
+# case, is not the same letter as char $n.  Equal characters are the usual case
+# and are tested first.
+sub _c_differs_from_upper($c, $n) { "$c != $n && ($c != $n - 32 || (unsigned char)($n - 'a') >= 26)" }
+sub _c_differs_from_lower($c, $n) { "$c != $n && ($c != $n + 32 || (unsigned char)($n - 'A') >= 26)" }
+
 sub _generate_lookup_by_name_switch($self, $options) {
    my $info= $self->_name_search_info($options);
    my $caseless= $info->{caseless};
@@ -726,7 +761,7 @@ sub _generate_lookup_by_name_switch($self, $options) {
    my $str_ptr= $options->{str_ptr} // 'str';
    my $enum_table= $self->value_table_var;
    my $idx_var= $options->{idx_var} // 'test_el';
-   my ($ofs_var, $pos_var, $buf_var)= map $idx_var.$_, qw( _ofs _pos _buf );
+   my ($ofs_var, $pos_var, $buf_var, $ch_var)= map $idx_var.$_, qw( _ofs _pos _buf _ch );
    my ($norm, $c_norm, $names_are_normalized)= @{$info}{qw( norm c_norm names_are_normalized )};
    my $value_var= $options->{value_var};
    my @search_set= @{ $info->{search_set} };
@@ -742,7 +777,7 @@ sub _generate_lookup_by_name_switch($self, $options) {
          "char ${buf_var}[$lengths[-1]];",
          "size_t $pos_var;",
          "for ($pos_var= 0; $pos_var < $len_var && $pos_var < $lengths[-1]; $pos_var++)",
-         "${indent}${buf_var}[$pos_var]= $c_norm((unsigned char) ${str_ptr}[$pos_var]);",
+         "${indent}${buf_var}[$pos_var]= ".$c_norm->("${str_ptr}[$pos_var]").";",
       ) : ()),
       "switch ($len_var) {",
    );
@@ -770,9 +805,10 @@ sub _generate_lookup_by_name_switch($self, $options) {
       "${indent}if (memcmp($buf_var, $name_expr, $len_var) == 0) {",
    ) : (
       # There isn't a portable caseless comparison function, so use a loop.
-      "${indent}for ($pos_var= 0; $pos_var < $len_var; $pos_var++)",
-      "${indent}${indent}if (${buf_var}[$pos_var]"
-         ." != $c_norm((unsigned char) (${name_expr})[$pos_var])) break;",
+      "${indent}for ($pos_var= 0; $pos_var < $len_var; $pos_var++) {",
+      "${indent}${indent}char $ch_var= (${name_expr})[$pos_var];",
+      "${indent}${indent}if (".$info->{c_differs}->("${buf_var}[$pos_var]", $ch_var).") break;",
+      "${indent}}",
       "${indent}if ($pos_var == $len_var) {",
    );
    push @code,
@@ -839,7 +875,7 @@ int cpppp_enum_find(const void *table, size_t stride, size_t count,
       const void *key, size_t key_len, int key_type)
 END_C
 chomp $find_fn_proto;
-our @find_fn_includes= ( '#include <stddef.h>', '#include <string.h>', '#include <ctype.h>' );
+our @find_fn_includes= ( '#include <stddef.h>', '#include <string.h>' );
 our $find_fn_doc= <<'END_C';
 /* Binary search of a table of 'count' structs of size 'stride', for the one
  * whose field at 'key_ofs' matches the 'key_len' bytes at 'key'.
@@ -847,7 +883,7 @@ our $find_fn_doc= <<'END_C';
  * if the table itself is in that order.
  * The low byte of key_type describes the field:
  *   0: pointer to a NUL-terminated name
- *   1: same, compared ignoring case
+ *   1: same, compared ignoring the case of ASCII letters
  *   2: signed integer of size key_len
  *   3: unsigned integer of size key_len
  * The remaining bits of key_type (key_type >> 8) are a number of bytes to
@@ -862,6 +898,7 @@ our $find_fn_body= <<'END_C';
    int cmp, type= key_type & 0xFF;
    #define CPPPP_ENUM_CMP(T) { T a, b; memcpy(&a, key, sizeof a); \
       memcpy(&b, rec, sizeof b); cmp= a < b? -1 : a > b; }
+   #define CPPPP_ENUM_UPPER(c) ((c) >= 'a' && (c) <= 'z'? (c) - 32 : (c))
    while (lo < hi) {
       mid= (lo + hi) / 2;
       row= order? order[mid] : mid;
@@ -882,7 +919,7 @@ our $find_fn_body= <<'END_C';
          name= *(const char * const *) rec + skip;
          for (pos= 0, cmp= 0; !cmp && pos < key_len; pos++)
             cmp= !name[pos]? 1
-               : type? toupper((unsigned char) str[pos]) - toupper((unsigned char) name[pos])
+               : type? CPPPP_ENUM_UPPER((unsigned char) str[pos]) - CPPPP_ENUM_UPPER((unsigned char) name[pos])
                : (unsigned char) str[pos] - (unsigned char) name[pos];
          if (!cmp && name[key_len])
             cmp= -1;
@@ -895,6 +932,7 @@ our $find_fn_body= <<'END_C';
          return (int) row;
    }
    #undef CPPPP_ENUM_CMP
+   #undef CPPPP_ENUM_UPPER
    return -1;
 }
 END_C
@@ -976,7 +1014,7 @@ sub _generate_bsearch_tables($self, $options) {
    }
    my $order= $self->_value_order;
    push @code, $self->_generate_index_table($self->_by_value_var, $order)
-      if $order && !_is_identity($order);
+      if $order && $self->lookup_by_value && !_is_identity($order);
    push @code, $self->_generate_find_function($options);
    return @code;
 }
@@ -1127,7 +1165,7 @@ int cpppp_enum_hash_find(const void *table, size_t stride, size_t count,
       const unsigned short *hash, const char *str, size_t len, int key_type)
 END_C
 chomp $hash_fn_proto;
-our @hash_fn_includes= ( '#include <stddef.h>', '#include <stdint.h>', '#include <ctype.h>' );
+our @hash_fn_includes= ( '#include <stddef.h>', '#include <stdint.h>' );
 our $hash_fn_doc= <<'END_C';
 /* Find the 'len' bytes at 'str' among the names of a table of 'count' structs
  * of size 'stride' whose first field is a pointer to a NUL-terminated name,
@@ -1135,8 +1173,8 @@ our $hash_fn_doc= <<'END_C';
  * 'hash' is: multiplier, bucket mask, slot mask, displacement of each bucket,
  * and then the slots.  A slot is a row number, or a row number plus 'count'
  * if the string is that row's name without its prefix, or larger if empty.
- * The low byte of key_type is 1 to ignore case, and the remaining bits
- * (key_type >> 8) are the length of the prefix.
+ * The low byte of key_type is 1 to ignore the case of ASCII letters, and the
+ * remaining bits (key_type >> 8) are the length of the prefix.
  * The hash is h * multiplier + c for each character (as in D. J. Bernstein's
  * "djb2") finished with the mixing function of A. Appleby's MurmurHash3, and
  * the table is built by the "hash and displace" method of R. Pagh.
@@ -1148,9 +1186,13 @@ our $hash_fn_body= <<'END_C';
    size_t pos, row, skip= 0;
    const char *name;
    int fold= key_type & 0xFF;
+   unsigned c, n;
    uint32_t h= (uint32_t) len;
-   for (pos= 0; pos < len; pos++)
-      h= h * hash[0] + (unsigned char)(fold? toupper((unsigned char) str[pos]) : str[pos]);
+   #define CPPPP_ENUM_UPPER(c) ((c) - 'a' < 26u? (c) - 32 : (c))
+   for (pos= 0; pos < len; pos++) {
+      c= (unsigned char) str[pos];
+      h= h * hash[0] + (fold? CPPPP_ENUM_UPPER(c) : c);
+   }
    h ^= h >> 16;
    h *= 0x85EBCA6BU;
    h ^= h >> 13;
@@ -1164,11 +1206,13 @@ our $hash_fn_body= <<'END_C';
          return -1;
    }
    name= *(const char * const *)((const char *) table + row * stride) + skip;
-   for (pos= 0; pos < len; pos++)
-      if (!name[pos] || (fold
-            ? toupper((unsigned char) str[pos]) != toupper((unsigned char) name[pos])
-            : str[pos] != name[pos]))
+   for (pos= 0; pos < len; pos++) {
+      c= (unsigned char) str[pos];
+      n= (unsigned char) name[pos];
+      if (!n || (c != n && (!fold || CPPPP_ENUM_UPPER(c) != CPPPP_ENUM_UPPER(n))))
          return -1;
+   }
+   #undef CPPPP_ENUM_UPPER
    return name[len]? -1 : (int) row;
 }
 END_C
