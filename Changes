@@ -1,4 +1,4 @@
-0.006 - (unreleased)
+0.006 - 2026-12-07
   - Templates can now be nested.  Calling "template(...)" from within a
      template creates another template whose output flows into the one
      that called it, so "${{ template(...) }}" or "${{ $tpl->method }}"
