@@ -239,7 +239,10 @@ sub parse($self, $in, $filename=undef, $line=undef) {
          $perl .= $self->_transform_template_perl($pl, $line);
          $perl_line= $line+1;
       }
-      elsif (/^(.*?) ## ?((?:if|unless|for|while|unless) .*)/) { # perl conditional suffix, half tpl/half perl
+      # The whitespace before the '##' is matched possessively, starting only at
+      # the beginning of a run of whitespace, so that a long run can't make the
+      # match quadratic.
+      elsif (/^(.*?)(?<!\s)\s++## ?((?:if|unless|for|while|until) .*)/) { # perl conditional suffix, half tpl/half perl
          my ($tpl, $pl)= ($1, $2);
          end_tpl() if defined $cur_tpl;
          $tpl_start_line= $line;

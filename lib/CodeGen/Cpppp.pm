@@ -166,6 +166,25 @@ Directly perform the work of inlining one function into another.
 
 =back
 
+=head2 Perl suffix on a template line
+
+A line of template may end with C<##> and a perl statement modifier, which
+applies to that one line:
+
+  parent,   ## if $feature_parent;
+  $_,       ## for @extra_fields;
+
+The modifier must begin with one of C<if>, C<unless>, C<for>, C<while> or
+C<until>, and the C<##> must be preceded by whitespace, all of which is
+removed from the line along with the suffix.
+
+There should only be one C<##> on such a line.  If there are several, the
+suffix begins at the first one that is followed by one of those keywords.
+Any C<##> before that is ordinary text of the template, and anything after it
+(including another C<##>) is part of the perl expression, where C<#> starts a
+perl comment.  A C<##> that isn't followed by one of those keywords is always
+ordinary text.
+
 =head1 ATTRIBUTES
 
 =head2 autoindent
