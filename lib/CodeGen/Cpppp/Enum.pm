@@ -257,6 +257,41 @@ sub max_waste_factor($self, @val) {
    $self->{max_waste_factor} // 2;
 }
 
+=head2 caseless
+
+Default for the C<caseless> option of L</generate_lookup_by_name>.
+
+=head2 prefixless
+
+Default for the C<prefixless> option of L</generate_lookup_by_name>.
+
+=head2 helper_section
+
+Output section name into which shared helper functions can be written.
+
+If code generation needs common helper functions, they are normally generated
+inline, guarded by macros to prevent duplicates.  If you would rather have one
+instance of the helper shared among many compilation units (or just consolidate
+helpers into a designated file) you can set this attribute to the Output
+section where shared code should be written.
+
+=cut
+
+sub caseless($self, @val) {
+   if (@val) { $self->{caseless}= $val[0]; return $self }
+   $self->{caseless}
+}
+
+sub prefixless($self, @val) {
+   if (@val) { $self->{prefixless}= $val[0]; return $self }
+   $self->{prefixless}
+}
+
+sub helper_section($self, @val) {
+   if (@val) { $self->{helper_section}= $val[0]; return $self }
+   $self->{helper_section}
+}
+
 =head2 algorithm
 
 One of 'bsearch', 'hashtable', 'switch'.
@@ -271,9 +306,20 @@ follows:
 
 =item bsearch
 
-Secondary arrays of integers are built that refer back to the enum array.
-These arrays are searched during name or value lookups using the C library
-C<bsearch> function.  This results in the least space usage.
+The enum array is written in order of the names, and each lookup is a call to
+one binary search function that is shared by all enums (see L</helper_section>).
+Secondary arrays of integers that refer back to the enum array are built for
+the orderings that differ from that: the order of the values, and the order of
+the names without regard to case, if that is different.  This results in the
+least code per enum.
+
+The array for caseless order is only generated if L</caseless> is set, or the
+option is passed to L</generate_static_tables>.
+
+A lookup by value is generated without the shared function if L</type> is not
+a standard integer type of known signedness (C<int>, C<unsigned long>,
+C<int16_t>, C<size_t>, etc.), and falls back to C<switch> if the order of the values can't be
+determined, which is when they are expressions without a common base.
 
 =item hashtable
 
@@ -295,7 +341,7 @@ our %_algorithm= map +( $_ => 1 ), qw( bsearch hashtable switch );
 sub algorithm($self, @val) {
    if (@val) {
       !defined $val[0] or $_algorithm{$val[0]}
-         or croak "Unknown parse_design '$val[0]', expected one of ".join(', ', keys %_algorithm);
+         or croak "Unknown algorithm '$val[0]', expected one of ".join(', ', sort keys %_algorithm);
       $self->{algorithm}= $val[0];
       return $self;
    }
@@ -439,6 +485,17 @@ sub _names($self) {
    }
 }
 
+# Returns the same as _names, with a 4th element of the index within ->values,
+# but in the order of the rows of the value table.  The table is in order of
+# declaration, except for algorithm 'bsearch' where it is in order of name.
+sub _rows($self) {
+   my $i= 0;
+   my @rows= map [ @$_, $i++ ], $self->_names;
+   @rows= sort { $a->[0] cmp $b->[0] or $a->[3] <=> $b->[3] } @rows
+      if $self->_algorithm eq 'bsearch';
+   @rows;
+}
+
 sub _generate_declaration_macros($self, $options) {
    my @names= $self->_names;
    my $name_width= max map length($_->[0]), @names;
@@ -450,18 +507,33 @@ sub _generate_declaration_macros($self, $options) {
   @code_lines= $enum->generate_static_tables(%options);
 
 Return lines of code that declare the tables needed for the lookups.  This
-always includes a table in the same order as the declaration of the enum values,
-but may also include additional hash tables or lookup tables to represent the
-values in alphabetical order.
+always includes a table of name/value pairs, and for algorithm C<bsearch> may
+also include arrays which list the rows of that table in other orders, and
+the declaration or definition of the shared search function.
+
+Options C<caseless> and C<helper_section> override the attributes of the same
+name.  Option C<output> is the L<CodeGen::Cpppp::Output> that receives the
+helper section, if you aren't calling this from a template.
 
 =cut
 
 sub generate_static_tables($self, %options) {
-   return join "\n", _generate_enum_table($self, \%options);
+   my @code= $self->_generate_enum_table(\%options);
+   push @code, $self->_generate_bsearch_tables(\%options)
+      if $self->_algorithm eq 'bsearch';
+   return join "\n", @code;
+}
+
+# The algorithm is deliberately not an option of the generate_ methods because
+# they all need to agree on the order of the table.
+sub _algorithm($self) {
+   my $alg= $self->algorithm // 'switch';
+   croak "Algorithm '$alg' is not implemented" unless $alg eq 'switch' || $alg eq 'bsearch';
+   $alg;
 }
 
 sub _generate_enum_table($self, $options) {
-   my @names= map $_->[0], $self->_names;
+   my @names= map $_->[0], $self->_rows;
    my $name_width= max map length, @names;
    my $indent= $self->_current_indent;
    my $fmt= $indent.$indent.'{ "%s",%*s %s },';
@@ -486,23 +558,25 @@ the implementation returns NULL if this value does not have a name.
 =cut
 
 sub generate_lookup_by_value($self, %options) {
-   return join "\n", $self->_generate_lookup_by_value_switch(\%options);
+   return join "\n", $self->_algorithm eq 'bsearch'
+      ? $self->_generate_lookup_by_value_bsearch(\%options)
+      : $self->_generate_lookup_by_value_switch(\%options);
 }
 
 sub _generate_lookup_by_value_switch($self, $options) {
-   my @names= $self->_names;
-   my $name_width= max map length($_->[0]), @names;
+   my @rows= $self->_rows;
+   my $name_width= max map length($_->[0]), @rows;
    my $val_variable= 'value';
    my $enum_table= $self->value_table_var;
    # Generate a switch() table to look them up
    my @code= "switch ($val_variable) {";
    my $fmt=  "case %s:%*s return ${enum_table}[%d].name;";
    # A value can only appear in the switch once.  When several names share a
-   # value, the first name is the one returned.
+   # value, the first name declared is the one returned.
    my %seen;
-   for (0..$#names) {
-      next if $seen{$names[$_][2]}++;
-      push @code, sprintf($fmt, $names[$_][0], $name_width - length($names[$_][0]), '', $_);
+   for (sort { $rows[$a][3] <=> $rows[$b][3] } 0..$#rows) {
+      next if $seen{$rows[$_][2]}++;
+      push @code, sprintf($fmt, $rows[$_][0], $name_width - length($rows[$_][0]), '', $_);
    }
    push @code, 'default: return NULL;', '}';
    return @code;
@@ -518,9 +592,9 @@ return true (if found) or false if not found.
 
 The code declares a variable C<test_el> which holds the index of the matching
 row of the value table, or -1 if there was no match.  The string does not need
-to be NUL-terminated.  The code uses C<memcmp> from C<string.h>, and with the
-C<caseless> option, C<toupper> or C<tolower> from C<ctype.h> and the type
-C<size_t>.
+to be NUL-terminated.  For algorithm C<switch>, the code uses C<memcmp> from
+C<string.h>, and with the C<caseless> option, C<toupper> or C<tolower> from
+C<ctype.h> and the type C<size_t>.
 
 Options:
 
@@ -568,43 +642,45 @@ Name of the variable holding the length of the string.  Default C<len>.
 =cut
 
 sub generate_lookup_by_name($self, %options) {
-   my @code= $self->_generate_lookup_by_name_switch(\%options);
+   my @code= $self->_algorithm eq 'bsearch'
+      ? $self->_generate_lookup_by_name_bsearch(\%options)
+      : $self->_generate_lookup_by_name_switch(\%options);
    push @code, 'return '.($options{idx_var} // 'test_el').' >= 0;'
       if $options{return} // 1;
    return join "\n", @code;
 }
 
-sub _generate_lookup_by_name_switch($self, $options) {
-   my @names= $self->_names;
-   my $caseless= $options->{caseless};
-   my $prefixless= $options->{prefixless};
-   my $indent= $self->_current_indent;
-   my $len_var= $options->{len_var} // 'len';
-   my $str_ptr= $options->{str_ptr} // 'str';
-   my $enum_table= $self->value_table_var;
-   my $idx_var= $options->{idx_var} // 'test_el';
-   my ($ofs_var, $pos_var, $buf_var)= map $idx_var.$_, qw( _ofs _pos _buf );
+# Collect everything the name-lookup generators need to know about the names
+# and the options that affect how they are compared.
+sub _name_search_info($self, $options) {
+   my @names= $self->_rows;
+   my %info= (
+      names => \@names,
+      caseless => $options->{caseless} // $self->caseless,
+      prefixless => $options->{prefixless} // $self->prefixless,
+   );
    # For caseless matching, the input gets copied to a buffer in a single case
    # so that each character is only converted once.  If the names of the enum
-   # are entirely one case, convert to that so the buffer can be compared to
-   # the name with memcmp.  Else convert to lowercase and compare to the name
-   # one character at a time.  These match C's tolower/toupper in the C locale.
-   my ($norm, $c_norm, $names_are_normalized);
-   if ($caseless) {
+   # are entirely one case, convert to that so the buffer can be compared
+   # directly to the name.  Else convert to lowercase and also convert each
+   # character of the name.  These match C's tolower/toupper in the C locale.
+   if ($info{caseless}) {
       my $all_names= join '', map $_->[0], @names;
       if ($all_names !~ /[a-z]/) {
-         ($norm, $c_norm, $names_are_normalized)= (sub { $_[0] =~ tr/a-z/A-Z/r }, 'toupper', 1);
+         @info{qw( norm c_norm names_are_normalized )}=
+            (sub { $_[0] =~ tr/a-z/A-Z/r }, 'toupper', 1);
       } else {
-         ($norm, $c_norm, $names_are_normalized)= (sub { $_[0] =~ tr/A-Z/a-z/r }, 'tolower', $all_names !~ /[A-Z]/);
+         @info{qw( norm c_norm names_are_normalized )}=
+            (sub { $_[0] =~ tr/A-Z/a-z/r }, 'tolower', $all_names !~ /[A-Z]/);
       }
    }
-   my $value_var= $options->{value_var};
+   my $norm= $info{norm};
    # Each element of the search set is [ $string, $table_idx, $offset_within_table_name ]
-   my (@search_set, %seen, $have_ofs);
+   my (@search_set, %seen);
    for (0..$#names) {
       push @search_set, [ $names[$_][0], $_, 0 ];
    }
-   if ($prefixless) {
+   if ($info{prefixless}) {
       for (0..$#names) {
          my $ofs= length($names[$_][0]) - length($names[$_][1]);
          push @search_set, [ $names[$_][1], $_, $ofs ]
@@ -621,7 +697,26 @@ sub _generate_lookup_by_name_switch($self, $options) {
          if $names[$prev->[1]][2] ne $names[$_->[1]][2];
       $prev == $_
    } @search_set;
-   $have_ofs= grep $_->[2], @search_set;
+   $info{search_set}= \@search_set;
+   $info{longest}= max map length($_->[0]), @search_set;
+   # All names share the prefix, so there is only one possible nonzero offset
+   ($info{prefix_len})= map $_->[2], grep $_->[2], @search_set;
+   \%info;
+}
+
+sub _generate_lookup_by_name_switch($self, $options) {
+   my $info= $self->_name_search_info($options);
+   my $caseless= $info->{caseless};
+   my $indent= $self->_current_indent;
+   my $len_var= $options->{len_var} // 'len';
+   my $str_ptr= $options->{str_ptr} // 'str';
+   my $enum_table= $self->value_table_var;
+   my $idx_var= $options->{idx_var} // 'test_el';
+   my ($ofs_var, $pos_var, $buf_var)= map $idx_var.$_, qw( _ofs _pos _buf );
+   my ($norm, $c_norm, $names_are_normalized)= @{$info}{qw( norm c_norm names_are_normalized )};
+   my $value_var= $options->{value_var};
+   my @search_set= @{ $info->{search_set} };
+   my $have_ofs= defined $info->{prefix_len};
    my %by_len;
    for (@search_set) {
       push @{ $by_len{length $_->[0]} }, $_;
@@ -713,6 +808,275 @@ sub _binary_split($self, $vals, $norm, $str_var, $idx_var='test_el') {
          # else { statement }
          : ( '} else {', (map $indent.$_, @ge_src), '}' )
       )
+   );
+}
+
+# ---------------------------------------------------------------------------
+# Algorithm 'bsearch'
+#
+# The value table is written in order of name, and the lookups are calls to
+# one function shared by every enum.  For orderings that differ from the
+# table, an array of row numbers is generated in that order.
+
+our $find_fn= 'cpppp_enum_find';
+our $find_fn_proto= <<'END_C';
+int cpppp_enum_find(const void *table, size_t stride, size_t count,
+      const unsigned short *order, size_t key_ofs,
+      const void *key, size_t key_len, int key_type)
+END_C
+chomp $find_fn_proto;
+our @find_fn_includes= ( '#include <stddef.h>', '#include <string.h>', '#include <ctype.h>' );
+our $find_fn_doc= <<'END_C';
+/* Binary search of a table of 'count' structs of size 'stride', for the one
+ * whose field at 'key_ofs' matches the 'key_len' bytes at 'key'.
+ * 'order' lists the rows of the table in the order being searched, or is NULL
+ * if the table itself is in that order.
+ * The low byte of key_type describes the field:
+ *   0: pointer to a NUL-terminated name
+ *   1: same, compared ignoring case
+ *   2: signed integer of size key_len
+ *   3: unsigned integer of size key_len
+ * The remaining bits of key_type (key_type >> 8) are a number of bytes to
+ * skip at the start of each name.
+ * Returns the row number, or -1 if not found.
+ */
+END_C
+our $find_fn_body= <<'END_C';
+{
+   size_t lo= 0, hi= count, mid, row, pos, skip= (size_t) key_type >> 8;
+   const char *rec, *name, *str= (const char *) key;
+   int cmp, type= key_type & 0xFF;
+   #define CPPPP_ENUM_CMP(T) { T a, b; memcpy(&a, key, sizeof a); \
+      memcpy(&b, rec, sizeof b); cmp= a < b? -1 : a > b; }
+   while (lo < hi) {
+      mid= (lo + hi) / 2;
+      row= order? order[mid] : mid;
+      rec= (const char *) table + row * stride + key_ofs;
+      if (type == 2) {
+         if (key_len == sizeof(signed char)) CPPPP_ENUM_CMP(signed char)
+         else if (key_len == sizeof(short)) CPPPP_ENUM_CMP(short)
+         else if (key_len == sizeof(int)) CPPPP_ENUM_CMP(int)
+         else if (key_len == sizeof(long)) CPPPP_ENUM_CMP(long)
+         else CPPPP_ENUM_CMP(long long)
+      } else if (type == 3) {
+         if (key_len == sizeof(unsigned char)) CPPPP_ENUM_CMP(unsigned char)
+         else if (key_len == sizeof(unsigned short)) CPPPP_ENUM_CMP(unsigned short)
+         else if (key_len == sizeof(unsigned)) CPPPP_ENUM_CMP(unsigned)
+         else if (key_len == sizeof(unsigned long)) CPPPP_ENUM_CMP(unsigned long)
+         else CPPPP_ENUM_CMP(unsigned long long)
+      } else {
+         name= *(const char * const *) rec + skip;
+         for (pos= 0, cmp= 0; !cmp && pos < key_len; pos++)
+            cmp= !name[pos]? 1
+               : type? toupper((unsigned char) str[pos]) - toupper((unsigned char) name[pos])
+               : (unsigned char) str[pos] - (unsigned char) name[pos];
+         if (!cmp && name[key_len])
+            cmp= -1;
+      }
+      if (cmp < 0)
+         hi= mid;
+      else if (cmp > 0)
+         lo= mid + 1;
+      else
+         return (int) row;
+   }
+   #undef CPPPP_ENUM_CMP
+   return -1;
+}
+END_C
+
+# The key_type of the shared function for a C integer type, or undef if the
+# type isn't known to be an integer of known signedness.
+sub _find_fn_int_type($type) {
+   $type =~ s/^\s+|\s+$//g;
+   $type =~ s/\s+/ /g;
+   return 3 if $type =~ /^(?:unsigned(?: (?:char|short|int|long|long long))?(?: int)?|uint(?:8|16|32|64)_t|size_t)$/;
+   return 2 if $type =~ /^(?:(?:signed )?(?:short|int|long|long long)(?: int)?|signed(?: char)?|int(?:8|16|32|64)_t|ssize_t)$/;
+   return undef;
+}
+
+# The shared function is always compared in upper case, to match the common
+# convention for enum names so that they seldom need a second ordering.
+sub _bsearch_norm { $_[0] =~ tr/a-z/A-Z/r }
+
+# Row numbers in order of the name, as it will be compared.
+sub _name_order($self, $caseless=0) {
+   my @keys= map +($caseless? _bsearch_norm($_->[0]) : $_->[0]), $self->_rows;
+   [ sort { $keys[$a] cmp $keys[$b] or $a <=> $b } 0..$#keys ]
+}
+
+# Row numbers in order of value, with one element per distinct value (the
+# first one declared).  Returns undef if the order of the values can't be
+# determined, which is when they are expressions that don't share a common
+# base expression.
+sub _value_order($self) {
+   my $info= $self->_analysis;
+   return undef unless defined $info->{base_expr};
+   my @rows= $self->_rows;
+   my @ofs= map $info->{vals}[$_->[3]][2], @rows;
+   my %seen;
+   [ sort { $ofs[$a] <=> $ofs[$b] }
+     grep !$seen{$ofs[$_]}++,
+     sort { $rows[$a][3] <=> $rows[$b][3] } 0..$#rows ]
+}
+
+# True if the order is the same as the first N rows of the table
+sub _is_identity($order) {
+   !grep $order->[$_] != $_, 0..$#$order
+}
+
+# C expression for the 'order' argument
+sub _order_arg($self, $order, $var) {
+   _is_identity($order)? q{NULL} : $var;
+}
+
+sub _by_name_caseless_var($self) { $self->symbol_prefix . 'by_name_caseless' }
+sub _by_value_var($self)         { $self->symbol_prefix . 'by_value' }
+
+sub _generate_index_table($self, $name, $order) {
+   my $indent= $self->_current_indent;
+   my @code= "const unsigned short ${name}[] = {";
+   my $line= $indent;
+   for (0..$#$order) {
+      my $item= $order->[$_] . ($_ < $#$order? ',' : '');
+      if (length($line) + 1 + length($item) > 78 && $line =~ /\S/) {
+         push @code, $line;
+         $line= $indent;
+      }
+      $line .= ($line =~ /\S/? ' ' : '') . $item;
+   }
+   push @code, $line, '};';
+   return @code;
+}
+
+sub _generate_bsearch_tables($self, $options) {
+   my $count= scalar $self->values;
+   croak "Algorithm 'bsearch' is limited to 65536 values"
+      if $count > 0x10000;
+   my @code;
+   # Caseless comparison can be a different order than the table
+   if ($options->{caseless} // $self->caseless) {
+      my $order= $self->_name_order(1);
+      push @code, $self->_generate_index_table($self->_by_name_caseless_var, $order)
+         unless _is_identity($order);
+   }
+   my $order= $self->_value_order;
+   push @code, $self->_generate_index_table($self->_by_value_var, $order)
+      if $order && !_is_identity($order);
+   push @code, $self->_generate_find_function($options);
+   return @code;
+}
+
+# Either a static definition of the shared function, or an extern declaration
+# with the definition written (once) to the helper section.
+sub _generate_find_function($self, $options) {
+   my $section= $options->{helper_section} // $self->helper_section;
+   my $guard= uc $find_fn;
+   my @body= split /\n/, $find_fn_body;
+   # use the indent of the surrounding code
+   my $indent= $self->_current_indent;
+   s/^((?:   )+)/$indent x (length($1)\/3)/e for @body;
+   if (!defined $section) {
+      return (
+         "#ifndef $guard",
+         "#define $guard",
+         @find_fn_includes,
+         (split /\n/, $find_fn_doc),
+         (split /\n/, "static $find_fn_proto"),
+         @body,
+         "#endif",
+      );
+   }
+   my $output= $options->{output};
+   if (!defined $output) {
+      no warnings 'once';
+      my $tpl= $CodeGen::Cpppp::Template::current_template
+         or croak "Option 'helper_section' requires being called from a template,"
+            . " or the 'output' option";
+      $output= $tpl->{output};
+   }
+   $output->has_section($section)
+      or croak "No defined output section '$section'";
+   $output->append($section, join("\n",
+         @find_fn_includes,
+         (split /\n/, $find_fn_doc),
+         $find_fn_proto,
+         @body,
+      )."\n")
+      unless $output->{emitted_helper}{$find_fn}++;
+   return (
+      "#ifndef $guard",
+      "#define $guard",
+      "#include <stddef.h>",
+      (split /\n/, "extern $find_fn_proto;"),
+      "#endif",
+   );
+}
+
+sub _generate_lookup_by_value_bsearch($self, $options) {
+   my $order= $self->_value_order
+      # can't sort unknown expressions, but the C compiler can make a switch.
+      or return $self->_generate_lookup_by_value_switch($options);
+   my $indent= $self->_current_indent;
+   my $enum_table= $self->value_table_var;
+   my $order_arg= $self->_order_arg($order, $self->_by_value_var);
+   # The shared function can only read integer types of known signedness
+   if (my $key_type= _find_fn_int_type($self->type)) {
+      return (
+         "int row= $find_fn($enum_table, sizeof ${enum_table}[0], ".scalar(@$order).", $order_arg,",
+         "${indent}(const char *) &${enum_table}[0].value - (const char *) &${enum_table}[0],",
+         "${indent}&value, sizeof value, $key_type /* ".($key_type == 3? "unsigned" : "signed")." integer */);",
+         "return row < 0? NULL : ${enum_table}[row].name;",
+      );
+   }
+   my $row= $order_arg eq 'NULL'? 'mid' : $self->_by_value_var.'[mid]';
+   return (
+      "size_t lo= 0, hi= ".scalar(@$order).", mid;",
+      "while (lo < hi) {",
+      "${indent}mid= (lo + hi) / 2;",
+      "${indent}if (value < ${enum_table}[$row].value)",
+      "${indent}${indent}hi= mid;",
+      "${indent}else if (value > ${enum_table}[$row].value)",
+      "${indent}${indent}lo= mid + 1;",
+      "${indent}else",
+      "${indent}${indent}return ${enum_table}[$row].name;",
+      "}",
+      "return NULL;",
+   );
+}
+
+sub _generate_lookup_by_name_bsearch($self, $options) {
+   # this also checks for ambiguous names
+   my $info= $self->_name_search_info($options);
+   my $caseless= $info->{caseless}? 1 : 0;
+   my $indent= $self->_current_indent;
+   my $len_var= $options->{len_var} // 'len';
+   my $str_ptr= $options->{str_ptr} // 'str';
+   my $enum_table= $self->value_table_var;
+   my $idx_var= $options->{idx_var} // 'test_el';
+   my $value_var= $options->{value_var};
+   my $count= scalar @{$info->{names}};
+   my $order_arg= !$caseless? 'NULL'
+      : $self->_order_arg($self->_name_order(1), $self->_by_name_caseless_var);
+   my sub call($skip) {
+      my $key_type= $skip? "($skip << 8) | $caseless" : $caseless;
+      my $comment= ($skip? "name after prefix" : "name") . ($caseless? ", ignoring case" : "");
+      "$find_fn($enum_table, sizeof ${enum_table}[0], $count, $order_arg, "
+      . "0, $str_ptr, $len_var, $key_type /* $comment */);"
+   }
+   return (
+      "int $idx_var= ".call(0),
+      # For prefixless matching, search the complete names first, and then
+      # search again comparing to the portion of the name after the prefix.
+      # All names have the same prefix, so that is the same order.
+      ($info->{prefix_len}? (
+         "if ($idx_var < 0)",
+         "${indent}$idx_var= ".call($info->{prefix_len}),
+      ) : ()),
+      (defined $value_var
+         ? "if ($idx_var >= 0) $value_var= ${enum_table}[$idx_var].value;"
+         : "if ($idx_var >= 0 && value_out) *value_out= ${enum_table}[$idx_var].value;"
+      ),
    );
 }
 
