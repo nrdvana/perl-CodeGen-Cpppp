@@ -34,10 +34,16 @@ Lines of code for consumption by other related modules, exposing more data
 structures and macros than are appropriate for the public header.
 C<priority=200>
 
+=item private_decl
+
+Declarations which only affect this compilation unit, and need to come before
+its implementation: private macros and types, prototypes of static functions,
+and small static helper functions.
+C<priority=5000>
+
 =item private
 
-The implementation of the compilation unit, and declarations of things that
-will only affect this compilation unit.
+The implementation of the compilation unit.
 C<priority=10000>
 
 =back
@@ -58,6 +64,7 @@ Standard constructor, accpeting key/val list or hashref.
 our %standard_sections= (
    public => 100,
    protected => 200,
+   private_decl => 5000,
    private => 10000,
 );
 sub new($class, @args) {
@@ -76,7 +83,8 @@ sub new($class, @args) {
   $out->declare_sections($name1 => $priority, $name2 => ..);
 
 Declare one or more new sections.  If you omit the priority values, they will
-be automatically selected counting upward from the last section before C<'private'>.
+be automatically selected counting upward from the last section before
+C<'private_decl'>.
 
 =head2 section_priority
 
@@ -104,8 +112,8 @@ sub section_priority($self) {
 
 sub declare_sections($self, @list) {
    my $pri= $self->section_priority;
-   my $max_before_private= max grep $_ < $pri->{private}, values %$pri;
-   my $next= $max_before_private + 1;
+   my $limit= $pri->{private_decl} // $pri->{private};
+   my $next= 1 + max grep $_ < $limit, values %$pri;
    while (@list) {
       my $name= shift @list;
       looks_like_number($name) and croak "Expected non-numeric name at '$name'";
@@ -117,6 +125,23 @@ sub declare_sections($self, @list) {
       }
    }
    $self;
+}
+
+=head2 section_meta
+
+  my $hashref= $out->section_meta($section);
+
+Returns a hashref of metadata for the named section, which starts empty and is
+kept for the life of the Output object.  The section must be declared.
+This is a place for code generators to record facts about what they have
+written to a section, such as which helper functions it already contains.
+No keys are defined yet.
+
+=cut
+
+sub section_meta($self, $section) {
+   defined $self->{section_priority}{$section} or croak "Unknown section $section";
+   $self->{section_meta}{$section} //= {};
 }
 
 =head2 append

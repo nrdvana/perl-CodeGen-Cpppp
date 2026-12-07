@@ -280,13 +280,39 @@ generated lookup depends on knowing which values are equal and their order.
 
 =head2 helper_section
 
-Output section name into which shared helper functions can be written.
+Output section name into which shared helper functions are written.
 
-If code generation needs common helper functions, they are normally generated
-inline, guarded by macros to prevent duplicates.  If you would rather have one
-instance of the helper shared among many compilation units (or just consolidate
-helpers into a designated file) you can set this attribute to the Output
-section where shared code should be written.
+Algorithms C<bsearch> and C<hashtable> call a helper function that is shared
+by every enum.  Where its definition goes depends on this attribute:
+
+=over
+
+=item not specified
+
+If the code is being generated from within a template (or the C<output> option
+was given), a C<static> definition is written once to the C<private_decl>
+section of the output.  Otherwise it is the same as C<undef>.
+
+=item C<undef>
+
+A C<static> definition is returned by L</generate_static_tables> following the
+tables, guarded by a macro to prevent duplicates.  Use this when the lookup
+functions are going into a header, since then the helper has to be there too.
+
+=item C<'private_decl'>
+
+Same as not specified, but dies if there is no output object.
+
+=item any other section name
+
+One external definition is written to that section, and an C<extern>
+declaration is returned by L</generate_static_tables>.  Use this to share one
+instance of the helper among many compilation units, by directing that section
+to its own file.
+
+=back
+
+The C<static> definitions are guarded by a macro in every case.
 
 =cut
 
@@ -1031,40 +1057,58 @@ sub _generate_find_function($self, $options) {
 sub _generate_helper_function($self, $options, $fn) {
    my ($find_fn, $find_fn_proto, $find_fn_doc, $find_fn_body, @find_fn_includes)
       = (@{$fn}{qw( name proto doc body )}, @{$fn->{includes}});
-   my $section= $options->{helper_section} // $self->helper_section;
    my $guard= uc $find_fn;
    my @body= split /\n/, $find_fn_body;
    # use the indent of the surrounding code
    my $indent= $self->_current_indent;
    s/^((?:   )+)/$indent x (length($1)\/3)/e for @body;
-   if (!defined $section) {
-      return (
-         "#ifndef $guard",
-         "#define $guard",
-         @find_fn_includes,
-         (split /\n/, $find_fn_doc),
-         (split /\n/, "static $find_fn_proto"),
-         @body,
-         "#endif",
-      );
-   }
+   my @static_def= (
+      "#ifndef $guard",
+      "#define $guard",
+      @find_fn_includes,
+      (split /\n/, $find_fn_doc),
+      (split /\n/, "static $find_fn_proto"),
+      @body,
+      "#endif",
+   );
    my $output= $options->{output};
    if (!defined $output) {
       no warnings 'once';
-      my $tpl= $CodeGen::Cpppp::Template::current_template
-         or croak "Option 'helper_section' requires being called from a template,"
-            . " or the 'output' option";
-      $output= $tpl->{output};
+      my $tpl= $CodeGen::Cpppp::Template::current_template;
+      $output= $tpl->{output} if $tpl;
    }
+   # If the section wasn't specified (which is different from specifying undef)
+   # then use private_decl when there is an Output object to write it to.
+   my $section= exists $options->{helper_section}? $options->{helper_section}
+      : exists $self->{helper_section}? $self->{helper_section}
+      : defined $output && $output->has_section('private_decl')? 'private_decl'
+      : undef;
+   return @static_def
+      unless defined $section && length $section;
+   defined $output
+      or croak "Option 'helper_section' requires being called from a template,"
+         . " or the 'output' option";
    $output->has_section($section)
       or croak "No defined output section '$section'";
+   # TODO: this record of what was written belongs in $output->section_meta,
+   # once the design of that metadata is settled.
+   my $first= !$output->{emitted_helper}{$section}{$find_fn}++;
+   # The private declarations get a static definition, which is still guarded
+   # in case some other source of code adds the same function.
+   if ($section eq 'private_decl') {
+      $output->append($section, join("\n", @static_def)."\n")
+         if $first;
+      return;
+   }
+   # Any other section gets one external definition, and each user of it
+   # needs a declaration.
    $output->append($section, join("\n",
          @find_fn_includes,
          (split /\n/, $find_fn_doc),
          $find_fn_proto,
          @body,
       )."\n")
-      unless $output->{emitted_helper}{$find_fn}++;
+      if $first;
    return (
       "#ifndef $guard",
       "#define $guard",

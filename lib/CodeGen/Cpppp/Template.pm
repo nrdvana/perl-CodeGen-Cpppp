@@ -41,7 +41,7 @@ and postderef.
 
 =item C<:v0>
 
-Exports symbols C<PUBLIC>, C<PROTECTED>, C<PRIVATE>, C<compile_cpppp>
+Exports symbols C<PUBLIC>, C<PROTECTED>, C<PRIVATE_DECL>, C<PRIVATE>, C<compile_cpppp>
 
 =back
 
@@ -51,6 +51,7 @@ package CodeGen::Cpppp::Template::Exports {
    use constant {
       PUBLIC     => 'public',
       PROTECTED  => 'protected',
+      PRIVATE_DECL => 'private_decl',
       PRIVATE    => 'private',
       CALLER     => -1,
    };
@@ -58,7 +59,7 @@ package CodeGen::Cpppp::Template::Exports {
    use CodeGen::Cpppp::CSyntax qw( c_str c_str_escape );
    sub enum { require CodeGen::Cpppp::Enum; goto \&CodeGen::Cpppp::Enum::new; }
 
-   our @EXPORT_OK= qw( PUBLIC PROTECTED PRIVATE CALLER compile_cpppp create_template
+   our @EXPORT_OK= qw( PUBLIC PROTECTED PRIVATE_DECL PRIVATE CALLER compile_cpppp create_template
      format_commandline format_timestamp enum c_str c_str_escape
    );
    our %EXPORT_TAGS= (

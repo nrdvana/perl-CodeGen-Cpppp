@@ -925,4 +925,132 @@ C
    );
 };
 
+# By default in a template, the helpers are written once to private_decl
+subtest helpers_in_private_decl => sub {
+   my $class= create_template(<<'C', __FILE__, __LINE__+1);
+## use CodeGen::Cpppp::Enum;
+## my @enums= (
+##    CodeGen::Cpppp::Enum->new(algorithm => 'bsearch', values => [qw( FRUIT_PEAR FRUIT_APPLE FRUIT_FIG )]),
+##    CodeGen::Cpppp::Enum->new(algorithm => 'bsearch', values => [qw( TREE_OAK TREE_ELM )]),
+##    CodeGen::Cpppp::Enum->new(algorithm => 'hashtable', values => [qw( ROCK_SLATE ROCK_FLINT )]),
+## );
+## for my $enum (@enums) {
+##    my $sym= $enum->symbol_prefix;
+${{ $enum->generate_declaration }}
+${{ $enum->generate_static_tables }}
+
+static bool ${sym}parse(const char *str, size_t len, int *value_out) {
+  ${{ $enum->generate_lookup_by_name }}
+}
+
+## }
+C
+   my $out= CodeGen::Cpppp->new->new_template($class)->output;
+   my $decl= $out->get('private_decl');
+   is( scalar(()= $decl =~ /^static int cpppp_enum_find\(/mg), 1, 'one bsearch helper in private_decl' );
+   is( scalar(()= $decl =~ /^static int cpppp_enum_hash_find\(/mg), 1, 'one hashtable helper in private_decl' );
+   like( $decl, qr/^  size_t lo= 0,/m, "helper uses the template's indent" );
+   generated_c_ok('private section with helpers in private_decl',
+      code => $out->get('private'),
+      head => $TestGeneratedC::default_head . $decl,
+      expect => <<'C',
+@body
+#define FRUIT_PEAR  0
+#define FRUIT_APPLE 1
+#define FRUIT_FIG   2
+@end
+@body
+const struct { const char *name; const int value; }
+  fruit_value_table[] = {
+    { "FRUIT_APPLE", FRUIT_APPLE },
+    { "FRUIT_FIG",   FRUIT_FIG },
+    { "FRUIT_PEAR",  FRUIT_PEAR }
+  };
+@end
+@body
+const unsigned short fruit_by_value[] = {
+  2, 0, 1
+};
+@end
+
+static bool fruit_parse(const char *str, size_t len, int *value_out) {
+@body
+  int test_el= cpppp_enum_find(fruit_value_table, sizeof fruit_value_table[0], 3, NULL, 0, str, len, 0 /* name */);
+  if (test_el >= 0 && value_out) *value_out= fruit_value_table[test_el].value;
+  return test_el >= 0;
+@end
+}
+
+@body
+#define TREE_OAK 0
+#define TREE_ELM 1
+@end
+@body
+const struct { const char *name; const int value; }
+  tree_value_table[] = {
+    { "TREE_ELM", TREE_ELM },
+    { "TREE_OAK", TREE_OAK }
+  };
+@end
+@body
+const unsigned short tree_by_value[] = {
+  1, 0
+};
+@end
+
+static bool tree_parse(const char *str, size_t len, int *value_out) {
+@body
+  int test_el= cpppp_enum_find(tree_value_table, sizeof tree_value_table[0], 2, NULL, 0, str, len, 0 /* name */);
+  if (test_el >= 0 && value_out) *value_out= tree_value_table[test_el].value;
+  return test_el >= 0;
+@end
+}
+
+@body
+#define ROCK_SLATE 0
+#define ROCK_FLINT 1
+@end
+@body
+const struct { const char *name; const int value; }
+  rock_value_table[] = {
+    { "ROCK_SLATE", ROCK_SLATE },
+    { "ROCK_FLINT", ROCK_FLINT }
+  };
+@end
+@body
+const unsigned short rock_name_hash[] = {
+  31, 0, 1, 0, 1, 0
+};
+@end
+
+static bool rock_parse(const char *str, size_t len, int *value_out) {
+@body
+  int test_el= cpppp_enum_hash_find(rock_value_table, sizeof rock_value_table[0], 2, rock_name_hash, str, len, 0 /* name */);
+  if (test_el >= 0 && value_out) *value_out= rock_value_table[test_el].value;
+  return test_el >= 0;
+@end
+}
+
+C
+      checks => <<'C',
+   int v= -1;
+   CHECK(fruit_parse("FRUIT_APPLE", 11, &v) && v == FRUIT_APPLE);
+   CHECK(tree_parse("TREE_ELM", 8, &v) && v == TREE_ELM);
+   CHECK(rock_parse("ROCK_FLINT", 10, &v) && v == ROCK_FLINT);
+   CHECK(!rock_parse("ROCK_SLAT", 9, &v));
+C
+   );
+   is( $out->get, $out->get('public','protected','private_decl','private'), 'private_decl comes before private' );
+
+   # Asking for no section puts the helper back with the tables
+   my $inline= create_template(<<'C', __FILE__, __LINE__+1);
+## use CodeGen::Cpppp::Enum;
+## my $enum= CodeGen::Cpppp::Enum->new(algorithm => 'bsearch', helper_section => undef, values => [qw( A_X A_Y )]);
+${{ $enum->generate_static_tables }}
+C
+   $out= CodeGen::Cpppp->new->new_template($inline)->output;
+   is( $out->get('private_decl'), '', 'nothing in private_decl' );
+   like( $out->get('private'), qr/^static int cpppp_enum_find\(/m, 'helper is with the tables' );
+};
+
 done_testing;

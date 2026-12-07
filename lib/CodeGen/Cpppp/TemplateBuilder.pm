@@ -656,6 +656,7 @@ sub _template_scope_functions($self) {
       'my sub template { unshift @_, $self; goto $self->can("_new_nested_template") }',
       'my sub PUBLIC { "public" }',
       'my sub PROTECTED { "protected" }',
+      'my sub PRIVATE_DECL { "private_decl" }',
       'my sub PRIVATE { "private" }',
       'my sub CALLER { -1 }',
       'my $trim_comma= CodeGen::Cpppp::AntiCharacter->new(qr/,/, qr/\s*/);',
