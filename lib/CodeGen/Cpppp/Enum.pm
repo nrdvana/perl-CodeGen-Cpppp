@@ -323,9 +323,23 @@ determined, which is when they are expressions without a common base.
 
 =item hashtable
 
-Hash tables will be built that refer back to the enum array.  Hash function
-constants will be chosen to provide the fewest number of collisions possible.
-This results in good performance without much added code.
+A perfect hash table is built for the names, so that a lookup computes one
+hash of the input string, reads one slot of the table, and compares the string
+to one name.  The lookup is a call to a function shared by all enums (see
+L</helper_section>).  This is the best choice for enums with hundreds or
+thousands of names, where C<switch> generates a large amount of code and
+C<bsearch> needs many comparisons.  The table adds about 3 bytes per name
+(twice that for L</prefixless>) and the enum is limited to 32767 values.
+
+The table is specific to the L</caseless> and L</prefixless> settings, so if
+you pass those as options, pass the same ones to L</generate_static_tables>
+and L</generate_lookup_by_name>.
+
+The table is built with the "hash and displace" method of Rasmus Pagh, using
+a multiplicative string hash (the same form as Daniel J. Bernstein's "djb2")
+finished with the mixing function of Austin Appleby's MurmurHash3.
+
+Lookup by value is generated the same as for C<switch>.
 
 =item switch
 
@@ -519,8 +533,9 @@ helper section, if you aren't calling this from a template.
 
 sub generate_static_tables($self, %options) {
    my @code= $self->_generate_enum_table(\%options);
-   push @code, $self->_generate_bsearch_tables(\%options)
-      if $self->_algorithm eq 'bsearch';
+   my $alg= $self->_algorithm;
+   push @code, $self->_generate_bsearch_tables(\%options) if $alg eq 'bsearch';
+   push @code, $self->_generate_hash_tables(\%options) if $alg eq 'hashtable';
    return join "\n", @code;
 }
 
@@ -528,7 +543,7 @@ sub generate_static_tables($self, %options) {
 # they all need to agree on the order of the table.
 sub _algorithm($self) {
    my $alg= $self->algorithm // 'switch';
-   croak "Algorithm '$alg' is not implemented" unless $alg eq 'switch' || $alg eq 'bsearch';
+   croak "Unknown algorithm '$alg'" unless $_algorithm{$alg};
    $alg;
 }
 
@@ -642,9 +657,8 @@ Name of the variable holding the length of the string.  Default C<len>.
 =cut
 
 sub generate_lookup_by_name($self, %options) {
-   my @code= $self->_algorithm eq 'bsearch'
-      ? $self->_generate_lookup_by_name_bsearch(\%options)
-      : $self->_generate_lookup_by_name_switch(\%options);
+   my $method= $self->can("_generate_lookup_by_name_".$self->_algorithm);
+   my @code= $self->$method(\%options);
    push @code, 'return '.($options{idx_var} // 'test_el').' >= 0;'
       if $options{return} // 1;
    return join "\n", @code;
@@ -970,6 +984,15 @@ sub _generate_bsearch_tables($self, $options) {
 # Either a static definition of the shared function, or an extern declaration
 # with the definition written (once) to the helper section.
 sub _generate_find_function($self, $options) {
+   $self->_generate_helper_function($options, {
+      name => $find_fn, proto => $find_fn_proto, doc => $find_fn_doc,
+      body => $find_fn_body, includes => \@find_fn_includes,
+   });
+}
+
+sub _generate_helper_function($self, $options, $fn) {
+   my ($find_fn, $find_fn_proto, $find_fn_doc, $find_fn_body, @find_fn_includes)
+      = (@{$fn}{qw( name proto doc body )}, @{$fn->{includes}});
    my $section= $options->{helper_section} // $self->helper_section;
    my $guard= uc $find_fn;
    my @body= split /\n/, $find_fn_body;
@@ -1007,7 +1030,7 @@ sub _generate_find_function($self, $options) {
    return (
       "#ifndef $guard",
       "#define $guard",
-      "#include <stddef.h>",
+      $find_fn_includes[0],
       (split /\n/, "extern $find_fn_proto;"),
       "#endif",
    );
@@ -1073,6 +1096,191 @@ sub _generate_lookup_by_name_bsearch($self, $options) {
          "if ($idx_var < 0)",
          "${indent}$idx_var= ".call($info->{prefix_len}),
       ) : ()),
+      (defined $value_var
+         ? "if ($idx_var >= 0) $value_var= ${enum_table}[$idx_var].value;"
+         : "if ($idx_var >= 0 && value_out) *value_out= ${enum_table}[$idx_var].value;"
+      ),
+   );
+}
+
+# ---------------------------------------------------------------------------
+# Algorithm 'hashtable'
+#
+# A perfect hash of the names, built with the "hash and displace" method
+# (Rasmus Pagh, "Hash and Displace: Efficient Evaluation of Minimal Perfect
+# Hash Functions", 1999; refined as "CHD" by Belazzougui, Botelho and
+# Dietzfelbinger, "Hash, Displace, and Compress", 2009).  The names are divided
+# into small buckets by some bits of their hash, and each bucket is assigned a
+# displacement which, added to other bits of the hash, puts each of its names
+# into a slot of the table that no other name uses.  A lookup then inspects
+# exactly one slot.
+#
+# The hash of a string is the usual multiplicative one, h= h * MUL + c (it is
+# Daniel J. Bernstein's "djb2" when MUL is 33) where the multiplier is a
+# parameter of the table so that a different one can be chosen if two names
+# happen to collide.  The result is mixed with the 32-bit finalizer of
+# MurmurHash3 by Austin Appleby, which is in the public domain.
+
+our $hash_fn= 'cpppp_enum_hash_find';
+our $hash_fn_proto= <<'END_C';
+int cpppp_enum_hash_find(const void *table, size_t stride, size_t count,
+      const unsigned short *hash, const char *str, size_t len, int key_type)
+END_C
+chomp $hash_fn_proto;
+our @hash_fn_includes= ( '#include <stddef.h>', '#include <stdint.h>', '#include <ctype.h>' );
+our $hash_fn_doc= <<'END_C';
+/* Find the 'len' bytes at 'str' among the names of a table of 'count' structs
+ * of size 'stride' whose first field is a pointer to a NUL-terminated name,
+ * using a perfect hash table generated for those names.
+ * 'hash' is: multiplier, bucket mask, slot mask, displacement of each bucket,
+ * and then the slots.  A slot is a row number, or a row number plus 'count'
+ * if the string is that row's name without its prefix, or larger if empty.
+ * The low byte of key_type is 1 to ignore case, and the remaining bits
+ * (key_type >> 8) are the length of the prefix.
+ * The hash is h * multiplier + c for each character (as in D. J. Bernstein's
+ * "djb2") finished with the mixing function of A. Appleby's MurmurHash3, and
+ * the table is built by the "hash and displace" method of R. Pagh.
+ * Returns the row number, or -1 if not found.
+ */
+END_C
+our $hash_fn_body= <<'END_C';
+{
+   size_t pos, row, skip= 0;
+   const char *name;
+   int fold= key_type & 0xFF;
+   uint32_t h= (uint32_t) len;
+   for (pos= 0; pos < len; pos++)
+      h= h * hash[0] + (unsigned char)(fold? toupper((unsigned char) str[pos]) : str[pos]);
+   h ^= h >> 16;
+   h *= 0x85EBCA6BU;
+   h ^= h >> 13;
+   h *= 0xC2B2AE35U;
+   h ^= h >> 16;
+   row= hash[4 + hash[1] + (((h >> 16) + hash[3 + (h & hash[1])]) & hash[2])];
+   if (row >= count) {
+      row -= count;
+      skip= (size_t) key_type >> 8;
+      if (row >= count)
+         return -1;
+   }
+   name= *(const char * const *)((const char *) table + row * stride) + skip;
+   for (pos= 0; pos < len; pos++)
+      if (!name[pos] || (fold
+            ? toupper((unsigned char) str[pos]) != toupper((unsigned char) name[pos])
+            : str[pos] != name[pos]))
+         return -1;
+   return name[len]? -1 : (int) row;
+}
+END_C
+
+# 32-bit multiplication that doesn't depend on perl's integer size
+sub _mul32($a, $b) {
+   ((($a * ($b >> 16)) % 65536) * 65536 + $a * ($b & 0xFFFF)) % 4294967296;
+}
+
+# This must match the C function above
+sub _hash32($str, $mul) {
+   my $h= length $str;
+   $h= ($h * $mul + $_) % 4294967296 for unpack 'C*', $str;
+   $h ^= $h >> 16;
+   $h= _mul32($h, 0x85EBCA6B);
+   $h ^= $h >> 13;
+   $h= _mul32($h, 0xC2B2AE35);
+   $h ^= $h >> 16;
+   return $h;
+}
+
+# Multipliers to try, in order.  The first seldom fails.
+our @hash_multipliers= ( 33, 257, 31, 131, 65599 % 65536, map 2*$_+1001, 0..50 );
+
+# Build the perfect hash for a list of [ $string, $slot_value ].
+# Returns an arrayref of the 'hash' array described in the C comment, or
+# undef if one could not be found.
+sub _build_perfect_hash($keys, $empty) {
+   my $n= @$keys;
+   my ($slot_count, $bucket_count)= (1, 1);
+   # Leave a quarter of the slots empty, unless that exceeds what a 16-bit
+   # mask can describe.
+   $slot_count <<= 1 while $slot_count < $n + ($n >> 2) && $slot_count < 0x10000;
+   return undef if $n > $slot_count;
+   $bucket_count <<= 1 while $bucket_count * 4 < $n;
+   for (; $slot_count <= 0x10000; $slot_count <<= 1) {
+      mul: for my $mul (@hash_multipliers) {
+         my (@buckets, %seen);
+         for (@$keys) {
+            my $h= _hash32($_->[0], $mul);
+            next mul if $seen{$h}++;
+            push @{ $buckets[$h & ($bucket_count-1)] }, [ $h >> 16, $_->[1] ];
+         }
+         my @slots= ($empty) x $slot_count;
+         my @displace= (0) x $bucket_count;
+         # Largest buckets first, while there is the most room
+         for my $b (sort { @{$buckets[$b]} <=> @{$buckets[$a]} or $a <=> $b }
+                    grep $buckets[$_], 0..$#buckets
+         ) {
+            my $found;
+            d: for my $d (0 .. $slot_count-1) {
+               my %used;
+               for (@{ $buckets[$b] }) {
+                  my $slot= ($_->[0] + $d) & ($slot_count-1);
+                  next d if $slots[$slot] != $empty || $used{$slot}++;
+               }
+               $slots[ ($_->[0] + $d) & ($slot_count-1) ]= $_->[1]
+                  for @{ $buckets[$b] };
+               $displace[$b]= $d;
+               $found= 1;
+               last;
+            }
+            next mul unless $found;
+         }
+         return [ $mul, $bucket_count-1, $slot_count-1, @displace, @slots ];
+      }
+   }
+   return undef;
+}
+
+sub _hash_var($self, $info) {
+   $self->symbol_prefix . 'name_hash'
+      . ($info->{caseless}? '_caseless' : '')
+      . ($info->{prefix_len}? '_prefixless' : '');
+}
+
+sub _generate_hash_tables($self, $options) {
+   # this also checks for ambiguous names
+   my $info= $self->_name_search_info($options);
+   my $count= scalar @{$info->{names}};
+   croak "Algorithm 'hashtable' is limited to 32767 values"
+      if $count > 0x7FFF;
+   my @keys= map [
+         ($info->{caseless}? _bsearch_norm($_->[0]) : $_->[0]),
+         $_->[1] + ($_->[2]? $count : 0)
+      ], @{$info->{search_set}};
+   my $hash= _build_perfect_hash(\@keys, 2 * $count)
+      or croak "Can't find a perfect hash for the names of this enum";
+   return (
+      $self->_generate_index_table($self->_hash_var($info), $hash),
+      $self->_generate_helper_function($options, {
+         name => $hash_fn, proto => $hash_fn_proto, doc => $hash_fn_doc,
+         body => $hash_fn_body, includes => \@hash_fn_includes,
+      }),
+   );
+}
+
+sub _generate_lookup_by_name_hashtable($self, $options) {
+   my $info= $self->_name_search_info($options);
+   my $caseless= $info->{caseless}? 1 : 0;
+   my $len_var= $options->{len_var} // 'len';
+   my $str_ptr= $options->{str_ptr} // 'str';
+   my $enum_table= $self->value_table_var;
+   my $idx_var= $options->{idx_var} // 'test_el';
+   my $value_var= $options->{value_var};
+   my $count= scalar @{$info->{names}};
+   my $skip= $info->{prefix_len};
+   my $key_type= $skip? "($skip << 8) | $caseless" : $caseless;
+   my $comment= ($skip? "name with or without prefix" : "name") . ($caseless? ", ignoring case" : "");
+   return (
+      "int $idx_var= $hash_fn($enum_table, sizeof ${enum_table}[0], $count, "
+         . $self->_hash_var($info) . ", $str_ptr, $len_var, $key_type /* $comment */);",
       (defined $value_var
          ? "if ($idx_var >= 0) $value_var= ${enum_table}[$idx_var].value;"
          : "if ($idx_var >= 0 && value_out) *value_out= ${enum_table}[$idx_var].value;"

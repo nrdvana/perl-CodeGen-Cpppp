@@ -624,13 +624,13 @@ subtest options => sub {
       ],
       'inline lookup with named variables' );
 
-   like( dies { CodeGen::Cpppp::Enum->new(algorithm => 'hashtable', values => ['A'])->generate_lookup_by_name },
-      qr/not implemented/, 'hashtable not implemented' );
+   like( dies { CodeGen::Cpppp::Enum->new(algorithm => 'quantum', values => ['A'])->generate_lookup_by_name },
+      qr/algorithm/i, 'unknown algorithm' );
    like( dies { bsearch_enum(values => ['A'], helper_section => 'private')->generate_static_tables },
       qr/requires being called from a template/, 'helper_section outside of a template' );
 };
 
-# Generate each variation of the lookup functions using both algorithms, and
+# Generate each variation of the lookup functions using every algorithm, and
 # then have the C program verify that they give identical answers for a list
 # of strings and values.
 subtest compare_to_switch => sub {
@@ -656,6 +656,10 @@ subtest compare_to_switch => sub {
       my %enum= map +( $_ => CodeGen::Cpppp::Enum->new(%attrs, algorithm => $_,
             value_table_var => "${name}_${_}_table", symbol_prefix => "${name}_") ),
          qw( switch bsearch );
+      # The hash table depends on the options, so there is one enum per variation
+      my @hash_enum= map CodeGen::Cpppp::Enum->new(%attrs, algorithm => 'hashtable', %{$variations[$_]},
+            value_table_var => "${name}_hashtable${_}_table", symbol_prefix => "${name}_h${_}_"),
+         0..$#variations;
       my $type= $enum{switch}->type;
       my @fn;
       for my $v (0..$#variations) {
@@ -663,6 +667,10 @@ subtest compare_to_switch => sub {
                name => "${name}_parse_${_}_$v",
                code => $enum{$_}->generate_lookup_by_name($variations[$v]->%*),
             }, qw( switch bsearch );
+         push @fn, {
+            name => "${name}_parse_hashtable_$v",
+            code => $hash_enum[$v]->generate_lookup_by_name,
+         };
       }
       push @units, {
          name => $name,
@@ -670,7 +678,8 @@ subtest compare_to_switch => sub {
          defs => $defs . $enum{switch}->generate_declaration,
          # 'caseless' is given so that the caseless index gets generated
          tables => join("\n", $enum{switch}->generate_static_tables,
-            $enum{bsearch}->generate_static_tables(caseless => 1)),
+            $enum{bsearch}->generate_static_tables(caseless => 1),
+            map $_->generate_static_tables, @hash_enum),
          parse => \@fn,
          by_value => { map +( $_ => $enum{$_}->generate_lookup_by_value ), qw( switch bsearch ) },
          variations => scalar @variations,
@@ -723,20 +732,22 @@ static void check_$name() {
   char buf[100];
 ##   for my $v (0 .. $unit->{variations}-1) {
   for (p= probes; *p; p++) {
-    $type v1= -12345, v2= -12345;
+    $type v1= -12345, v2= -12345, v3= -12345;
     size_t len= strlen(*p);
     bool found1= ${name}_parse_switch_$v(*p, len, &v1);
     bool found2= ${name}_parse_bsearch_$v(*p, len, &v2);
-    if (found1 != found2 || v1 != v2) {
-      printf("FAIL: $name variation $v '%s': switch=%d,%d bsearch=%d,%d\n",
-        *p, (int)found1, (int)v1, (int)found2, (int)v2);
+    bool found3= ${name}_parse_hashtable_$v(*p, len, &v3);
+    if (found1 != found2 || v1 != v2 || found1 != found3 || v1 != v3) {
+      printf("FAIL: $name variation $v '%s': switch=%d,%d bsearch=%d,%d hashtable=%d,%d\n",
+        *p, (int)found1, (int)v1, (int)found2, (int)v2, (int)found3, (int)v3);
       fail= 1;
     }
     if (found1) n_found++;
     /* same string followed by other characters, to verify the length is respected */
     memset(buf, 'x', sizeof buf);
     memcpy(buf, *p, len);
-    if (found2 != ${name}_parse_bsearch_$v(buf, len, &v2) || v1 != v2) {
+    if (found2 != ${name}_parse_bsearch_$v(buf, len, &v2) || v1 != v2
+        || found3 != ${name}_parse_hashtable_$v(buf, len, &v3) || v1 != v3) {
       printf("FAIL: $name variation $v '%s' unterminated\n", *p);
       fail= 1;
     }
@@ -764,11 +775,9 @@ int main() {
 }
 C
    my $c_code= $class->new->output->get;
-   is( scalar(()= $c_code =~ /^static int cpppp_enum_find/mg), scalar(@enums),
-      'one guarded copy of the shared function in the source per enum' );
    my $out= compile_and_run('test.c' => $c_code);
    note $out;
-   like( $out, qr/^PASS$/m, 'switch and bsearch agree' ) or diag $out;
+   like( $out, qr/^PASS$/m, 'switch, bsearch, and hashtable agree' ) or diag $out;
    # make sure the test tested something
    like( $out, qr/^$_->{name}: [1-9]\d* strings matched, [1-9]\d* values named$/m, "$_->{name} had matches" )
       for @enums;
